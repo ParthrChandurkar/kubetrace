@@ -350,7 +350,9 @@ only identity, required selector label keys, and the Pod Ready condition.
 NetworkPolicy projection omits annotations and unrelated metadata.
 Hubble collection defaults to a 60-second window and 100 flows, permits at most
 3,600 seconds and 1,000 flows, uses a ten-second command timeout, and accepts at
-most 1,048,576 output bytes. Packet payloads are never retained.
+most 1,048,576 output bytes. The collector caps stdout while reading, discards
+stderr, and stops its Hubble subprocess on overflow or timeout. Packet
+payloads are never retained.
 
 ## Development checks
 

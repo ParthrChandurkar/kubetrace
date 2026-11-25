@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -236,11 +236,13 @@ def test_subprocess_client_uses_bounded_argument_array(
 ) -> None:
     captured: dict[str, Any] = {}
 
-    def fake_run(command: list[str], **options: Any) -> SimpleNamespace:
-        captured.update(command=command, options=options)
-        return SimpleNamespace(returncode=0, stdout=b"")
+    popen = subprocess.Popen
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    def fake_popen(command: list[str], **options: Any) -> subprocess.Popen[bytes]:
+        captured.update(command=command, options=options)
+        return popen([sys.executable, "-c", "pass"], **options)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     request = HubbleRequest(NOW, NOW, 10, 3.0, 100)
 
     assert SubprocessHubbleClient("hubble-bin", "relay:4245").observe(request) == b""
@@ -259,7 +261,43 @@ def test_subprocess_client_uses_bounded_argument_array(
         "11",
     ]
     assert captured["options"]["shell"] is False
-    assert captured["options"]["timeout"] == 3.0
+    assert captured["options"]["stderr"] == subprocess.DEVNULL
+
+
+@pytest.mark.parametrize(
+    ("script", "expected_error"),
+    [
+        ("import sys; sys.stderr.write('x' * 200000); print('{}')", None),
+        ("import os,time; os.write(1,b'x'*1025); time.sleep(60)", ValueError),
+        ("import time; time.sleep(60)", TimeoutError),
+        ("raise SystemExit(7)", RuntimeError),
+    ],
+)
+def test_subprocess_output_is_bounded_and_child_is_reaped(
+    monkeypatch: pytest.MonkeyPatch,
+    script: str,
+    expected_error: type[Exception] | None,
+) -> None:
+    popen = subprocess.Popen
+    children: list[subprocess.Popen[bytes]] = []
+
+    def start_child(command: list[str], **options: Any) -> subprocess.Popen[bytes]:
+        child = popen([sys.executable, "-c", script], **options)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", start_child)
+    request = HubbleRequest(
+        NOW, NOW, 10, 0.5 if expected_error is TimeoutError else 5, 1024
+    )
+    client = SubprocessHubbleClient()
+    if expected_error:
+        with pytest.raises(expected_error):
+            client.observe(request)
+    else:
+        assert client.observe(request).splitlines() == [b"{}"]
+    assert len(children) == 1
+    assert children[0].returncode is not None
 
 
 def test_cli_enables_hubble_only_when_requested(

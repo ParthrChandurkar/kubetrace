@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from threading import Thread
+from typing import Any, BinaryIO, Protocol
 
 from kubetrace.engine import EvidenceCollector
 
@@ -50,18 +53,47 @@ class SubprocessHubbleClient:
                 str(request.max_flows + 1),
             )
         )
-        result = subprocess.run(
+        deadline = time.monotonic() + request.timeout_seconds
+        with subprocess.Popen(
             command,
             shell=False,
-            capture_output=True,
-            timeout=request.timeout_seconds,
-            check=False,
-        )
-        if result.returncode:
-            raise RuntimeError("hubble command failed")
-        if len(result.stdout) > request.max_output_bytes:
-            raise ValueError("hubble output limit exceeded")
-        return result.stdout
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        ) as process:
+            assert process.stdout is not None
+            result: Future[bytes] = Future()
+            reader = Thread(
+                target=_read_bounded_output,
+                args=(process.stdout, request.max_output_bytes, result),
+                daemon=True,
+            )
+            try:
+                reader.start()
+                output = result.result(timeout=max(0.0, deadline - time.monotonic()))
+                if process.wait(timeout=max(0.0, deadline - time.monotonic())):
+                    raise RuntimeError("hubble command failed")
+                return output
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+
+
+def _read_bounded_output(stream: BinaryIO, limit: int, result: Future[bytes]) -> None:
+    output = bytearray()
+    try:
+        while True:
+            chunk = stream.read(min(65_536, limit + 1 - len(output)))
+            if not chunk:
+                result.set_result(bytes(output))
+                return
+            if len(output) + len(chunk) > limit:
+                raise ValueError("hubble output limit exceeded")
+            output.extend(chunk)
+    except (OSError, ValueError) as error:
+        result.set_exception(error)
 
 
 class HubbleCollector:
