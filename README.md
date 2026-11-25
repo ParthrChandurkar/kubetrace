@@ -239,9 +239,11 @@ container-port mappings.
 
 KubeTrace correlates a bounded Hubble window with the target Service using
 complete Service-selected Pod identities and associated EndpointSlice IPs. When
-both identifiers are present they must agree. Optional traffic direction,
-protocol, destination port, peer namespace, and peer IP further constrain the
-match. Flow and Kubernetes collection windows must overlap.
+both identifiers are present, the EndpointSlice Pod reference must support the
+pair for confirmed policy attribution. Missing references allow qualified flow
+observations. Conflicting Pod/IP associations are excluded. Optional traffic
+direction, protocol, destination port, peer namespace, and peer IP further
+constrain the match. Flow and Kubernetes collection windows must overlap.
 
 The report keeps each source's provenance and can describe combined conditions,
 including ready endpoints with relevant drops, unready Pods with relevant

@@ -44,7 +44,11 @@
           "labels": {"kubernetes.io/service-name": "checkout"}
         },
         "endpoints": [
-          {"addresses": ["10.244.0.10"], "conditions": {"ready": true}}
+          {
+            "addresses": ["10.244.0.10"],
+            "conditions": {"ready": true},
+            "targetRef": {"kind": "Pod", "namespace": "shop", "name": "checkout-incident"}
+          }
         ]
       }
     ]

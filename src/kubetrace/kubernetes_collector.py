@@ -1014,6 +1014,8 @@ def _project_endpoint_slice(value: Any) -> dict[str, Any]:
         key=lambda endpoint: (
             tuple(endpoint["addresses"]),
             repr(endpoint["conditions"]["ready"]),
+            endpoint.get("targetRef", {}).get("namespace", ""),
+            endpoint.get("targetRef", {}).get("name", ""),
         )
     )
     return projected
@@ -1031,10 +1033,21 @@ def _project_endpoint(value: Any) -> dict[str, Any]:
     ready = None if conditions is None else getattr(conditions, "ready", None)
     if ready is not None and not isinstance(ready, bool):
         raise _MalformedResponse
-    return {
+    projected: dict[str, Any] = {
         "addresses": sorted(addresses),
         "conditions": {"ready": ready},
     }
+    target = getattr(value, "target_ref", None)
+    if getattr(target, "kind", None) == "Pod":
+        name = getattr(target, "name", None)
+        namespace = getattr(target, "namespace", None)
+        if isinstance(name, str) and name and isinstance(namespace, str) and namespace:
+            projected["targetRef"] = {
+                "kind": "Pod",
+                "name": name,
+                "namespace": namespace,
+            }
+    return projected
 
 
 def _project_label_selector(value: Any) -> dict[str, Any]:

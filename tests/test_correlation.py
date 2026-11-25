@@ -132,6 +132,49 @@ def test_conflicting_pod_identity_and_endpoint_ip_are_not_correlated() -> None:
     assert any("conflicting Pod-identity" in item for item in report.limitations)
 
 
+def test_crossed_pair_is_rejected_even_when_both_backends_match_service() -> None:
+    value = fixture("service-hubble-policy-drop.json")
+    pods = value["podList"]["items"]
+    second_pod = deepcopy(pods[0])
+    second_pod["metadata"].update(name="checkout-2", uid="pod-2")
+    pods.append(second_pod)
+    endpoints = value["endpointSliceList"]["items"][0]["endpoints"]
+    endpoints.append(
+        {
+            "addresses": ["10.244.0.11"],
+            "conditions": {"ready": False},
+            "targetRef": {"kind": "Pod", "namespace": "shop", "name": "checkout-2"},
+        }
+    )
+    value["flows"][0]["destination"]["ip"] = "10.244.0.11"
+
+    report = diagnose(value)
+    assert not any("policy-related" in item for item in report.confirmed_causes)
+    assert any("conflicting Pod-identity" in item for item in report.limitations)
+
+
+def test_legacy_endpoint_without_target_reference_qualifies_policy_drop() -> None:
+    value = fixture("service-hubble-policy-drop.json")
+    del value["endpointSliceList"]["items"][0]["endpoints"][0]["targetRef"]
+
+    report = diagnose(value)
+    assert any("matching dropped flows" in item for item in report.derived_findings)
+    assert not any("policy-related" in item for item in report.confirmed_causes)
+    assert any("verify the Pod/IP pair" in item for item in report.limitations)
+
+
+def test_duplicate_address_with_different_pod_references_is_ambiguous() -> None:
+    value = fixture("service-hubble-policy-drop.json")
+    endpoints = value["endpointSliceList"]["items"][0]["endpoints"]
+    duplicate = deepcopy(endpoints[0])
+    duplicate["targetRef"]["name"] = "checkout-2"
+    endpoints.append(duplicate)
+
+    report = diagnose(value)
+    assert not any("policy-related" in item for item in report.confirmed_causes)
+    assert any("conflicting Pod-identity" in item for item in report.limitations)
+
+
 def test_namespace_and_selector_mismatch_do_not_correlate_flow() -> None:
     value = fixture("service-hubble-policy-drop.json")
     value["podList"]["items"][0]["metadata"]["labels"]["app"] = "other"

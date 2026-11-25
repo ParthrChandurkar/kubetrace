@@ -761,6 +761,24 @@ def test_readiness_values_use_shared_rule(
     assert run_diagnostic(instance).outcome is expected
 
 
+def test_pod_target_reference_retains_only_correlation_fields() -> None:
+    backend = endpoint("10.244.0.10", False)
+    backend.target_ref = SimpleNamespace(
+        kind="Pod", name="checkout-1", namespace="shop", uid="omitted"
+    )
+    instance, _, _ = collector(
+        [page("100", "", [endpoint_slice("checkout", [backend])])]
+    )
+
+    evidence = instance.collect()
+    projected = evidence["endpointSliceList"]["items"][0]["endpoints"][0]
+    assert projected["targetRef"] == {
+        "kind": "Pod",
+        "name": "checkout-1",
+        "namespace": "shop",
+    }
+
+
 def test_external_name_skips_endpoint_slice_collection() -> None:
     external = service(service_type="ExternalName", external_name="api.example.test")
     instance, core, discovery = collector([], core_response=external)

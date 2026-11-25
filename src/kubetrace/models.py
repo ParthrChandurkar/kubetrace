@@ -65,6 +65,7 @@ class Endpoint:
     address_type: str
     address: str
     ready: bool | None
+    pod_identity: str | None = None
 
     @property
     def identity(self) -> tuple[str, str]:

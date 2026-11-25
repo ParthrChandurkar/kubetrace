@@ -349,8 +349,23 @@ def _normalize_endpoint(
         else:
             errors.append(f"{path}.conditions.ready must be true, false, or null")
             ready = None
+    pod_identity = None
+    target_value = endpoint.get("targetRef")
+    if target_value is not None:
+        target = _object(target_value, f"{path}.targetRef", errors)
+        if target.get("kind") == "Pod":
+            namespace = _dns_label(
+                target.get("namespace"), f"{path}.targetRef.namespace", errors
+            )
+            name = _dns_subdomain(target.get("name"), f"{path}.targetRef.name", errors)
+            pod_identity = f"{namespace}/{name}" if namespace and name else None
     return tuple(
-        Endpoint(address_type=address_type, address=address, ready=ready)
+        Endpoint(
+            address_type=address_type,
+            address=address,
+            ready=ready,
+            pod_identity=pod_identity,
+        )
         for address in addresses
     )
 
@@ -2126,24 +2141,36 @@ def _flow_endpoint_matches_pod(endpoint: FlowEndpoint, pods: set[str]) -> bool:
 class _CorrelatedFlow:
     flow: Flow
     match_basis: tuple[str, ...]
+    association_unverified: bool
 
 
 def _match_service_endpoint(
     endpoint: FlowEndpoint,
     pod_ids: set[str],
-    endpoint_ips: set[str],
-) -> tuple[bool, tuple[str, ...], bool]:
+    endpoint_pods: Mapping[str, set[str | None]],
+) -> tuple[tuple[str, ...], bool, bool]:
     pod_identity_present = bool(endpoint.namespace and endpoint.pod_name)
     pod_match = pod_identity_present and _flow_endpoint_matches_pod(endpoint, pod_ids)
     ip_present = endpoint.ip is not None
-    ip_match = ip_present and endpoint.ip in endpoint_ips
+    references = endpoint_pods.get(endpoint.ip, set()) if endpoint.ip else set()
+    ip_match = bool(references)
     if pod_identity_present and ip_present and pod_match != ip_match:
-        return False, (), True
+        return (), True, False
+    known_pods = references - {None}
+    if len(known_pods) > 1:
+        return (), True, False
+    if (
+        pod_match
+        and ip_match
+        and known_pods
+        and (f"{endpoint.namespace}/{endpoint.pod_name}" not in known_pods)
+    ):
+        return (), True, False
     basis = (
         *(("Pod identity",) if pod_match else ()),
         *(("EndpointSlice IP",) if ip_match else ()),
     )
-    return bool(basis), basis, False
+    return basis, False, pod_match and ip_match and None in references
 
 
 def _policy_correlation_state(
@@ -2280,16 +2307,14 @@ def _hubble_analysis(
         and not pod_evidence.completeness_issues
         else set()
     )
-    endpoint_ips = (
-        {
-            endpoint.address
-            for endpoint_slice in (evidence.endpoint_slices or ())
-            for endpoint in endpoint_slice.endpoints
-        }
-        if not evidence.completeness_issues
-        else set()
-    )
-    if not pod_ids and not endpoint_ips:
+    endpoint_pods: dict[str, set[str | None]] = {}
+    if not evidence.completeness_issues:
+        for endpoint_slice in evidence.endpoint_slices or ():
+            for endpoint in endpoint_slice.endpoints:
+                endpoint_pods.setdefault(endpoint.address, set()).add(
+                    endpoint.pod_identity
+                )
+    if not pod_ids and not endpoint_pods:
         limitations.append(
             "Complete Service-selected Pod identities or associated EndpointSlice "
             "IPs are required for Hubble correlation."
@@ -2334,18 +2359,22 @@ def _hubble_analysis(
             )
         )
         matches = tuple(
-            _match_service_endpoint(endpoint, pod_ids, endpoint_ips)
+            _match_service_endpoint(endpoint, pod_ids, endpoint_pods)
             for endpoint in candidates
         )
-        if any(match[2] for match in matches):
+        if any(conflict for _, conflict, _ in matches):
             ambiguous += 1
             continue
-        matched_candidates = tuple(match for match in matches if match[0])
+        matched_candidates = tuple(
+            (basis, unverified) for basis, _, unverified in matches if basis
+        )
         if not matched_candidates:
             unmatched += 1
             continue
         basis = tuple(
-            sorted({item for match in matched_candidates for item in match[1]})
+            sorted(
+                {item for match_basis, _ in matched_candidates for item in match_basis}
+            )
         )
         relevant = True
         if traffic is not None:
@@ -2358,7 +2387,11 @@ def _hubble_analysis(
             if traffic.peer.ip is not None:
                 relevant = relevant and peer.ip == traffic.peer.ip
         if relevant:
-            correlated.append(_CorrelatedFlow(flow, basis))
+            correlated.append(
+                _CorrelatedFlow(
+                    flow, basis, any(unverified for _, unverified in matched_candidates)
+                )
+            )
         else:
             unmatched += 1
     matched = tuple(item.flow for item in correlated)
@@ -2368,14 +2401,15 @@ def _hubble_analysis(
         flow.verdict == "DROPPED" and flow.policy_related is True for flow in matched
     )
     confirmable_policy_drops = sum(
-        flow.verdict == "DROPPED"
+        not item.association_unverified
+        and flow.verdict == "DROPPED"
         and flow.policy_related is True
         and flow.direction is not None
         and flow.protocol is not None
         and flow.destination_port is not None
         and _flow_endpoint_identified(flow.source)
         and _flow_endpoint_identified(flow.destination)
-        for flow in matched
+        for item, flow in zip(correlated, matched, strict=True)
     )
     basis_counts = {
         basis: sum(basis in item.match_basis for item in correlated)
@@ -2451,6 +2485,11 @@ def _hubble_analysis(
         limitations.append(
             f"{ambiguous} flows had conflicting Pod-identity and EndpointSlice-IP "
             "associations and were not correlated."
+        )
+    if any(item.association_unverified for item in correlated):
+        limitations.append(
+            "Some matching flows had no complete EndpointSlice Pod reference to "
+            "verify the Pod/IP pair and cannot confirm policy attribution."
         )
     if out_of_window:
         limitations.append(

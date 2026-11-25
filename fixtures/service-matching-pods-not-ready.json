@@ -61,6 +61,11 @@
             ],
             "conditions": {
               "ready": false
+            },
+            "targetRef": {
+              "kind": "Pod",
+              "namespace": "shop",
+              "name": "checkout-abc12"
             }
           }
         ]

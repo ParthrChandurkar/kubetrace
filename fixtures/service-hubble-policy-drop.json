@@ -42,7 +42,11 @@
         "name": "checkout-1",
         "labels": {"kubernetes.io/service-name": "checkout"}
       },
-      "endpoints": [{"addresses": ["10.244.0.10"], "conditions": {"ready": false}}]
+      "endpoints": [{
+        "addresses": ["10.244.0.10"],
+        "conditions": {"ready": false},
+        "targetRef": {"kind": "Pod", "namespace": "shop", "name": "checkout-1"}
+      }]
     }]
   },
   "podList": {
