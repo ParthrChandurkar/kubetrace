@@ -642,6 +642,23 @@ def test_elapsed_time_budget_is_inconclusive() -> None:
     assert diagnose(evidence).outcome is Outcome.INCONCLUSIVE
 
 
+def test_later_page_timeout_shrinks_and_no_call_starts_at_deadline() -> None:
+    times = iter([0.0, 0.0, 0.0, 0.0, 0.75, 0.75, 1.0, 1.0])
+    instance, _, discovery = collector(
+        [page("100", "next", []), page("100", "third", [])],
+        budgets=CollectionBudgets(max_elapsed_seconds=1.0),
+        monotonic_clock=lambda: next(times),
+    )
+
+    evidence = dict(instance.collect())
+
+    assert len(discovery.calls) == 2
+    assert discovery.calls[1]["_request_timeout"] == pytest.approx(
+        tuple(value * 0.25 / sum(TIMEOUT) for value in TIMEOUT)
+    )
+    assert issue_code(evidence) == "timeout"
+
+
 @pytest.mark.parametrize(
     ("error", "expected_code"),
     [

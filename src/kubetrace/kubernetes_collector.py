@@ -149,11 +149,12 @@ class KubernetesCollector:
         started = self.monotonic_clock()
         collected_at = self._collected_at()
         try:
-            self._check_elapsed(started, "read_service")
             response = self.core_api.read_namespaced_service(
                 name=self.service_name,
                 namespace=self.namespace,
-                _request_timeout=self.request_timeout,
+                _request_timeout=self._remaining_request_timeout(
+                    started, "read_service"
+                ),
             )
             self._check_elapsed(started, "read_service")
             service = _project_service(response)
@@ -188,12 +189,13 @@ class KubernetesCollector:
                     selector,
                 )
             try:
-                self._check_elapsed(started, "list_endpoint_slices")
                 arguments: dict[str, Any] = {
                     "namespace": self.namespace,
                     "label_selector": selector,
                     "limit": self.page_size,
-                    "_request_timeout": self.request_timeout,
+                    "_request_timeout": self._remaining_request_timeout(
+                        started, "list_endpoint_slices"
+                    ),
                 }
                 if continuation:
                     arguments["_continue"] = continuation
@@ -369,12 +371,13 @@ class KubernetesCollector:
                     self._pod_list_payload(items, resource_version, continuation),
                 )
             try:
-                self._check_elapsed(started, "list_pods")
                 arguments: dict[str, Any] = {
                     "namespace": self.namespace,
                     "label_selector": "",
                     "limit": self.page_size,
-                    "_request_timeout": self.request_timeout,
+                    "_request_timeout": self._remaining_request_timeout(
+                        started, "list_pods"
+                    ),
                 }
                 if continuation:
                     arguments["_continue"] = continuation
@@ -479,11 +482,12 @@ class KubernetesCollector:
                     self._policy_list_payload(items, resource_version, continuation),
                 )
             try:
-                self._check_elapsed(started, "list_network_policies")
                 arguments: dict[str, Any] = {
                     "namespace": self.namespace,
                     "limit": self.page_size,
-                    "_request_timeout": self.request_timeout,
+                    "_request_timeout": self._remaining_request_timeout(
+                        started, "list_network_policies"
+                    ),
                 }
                 if continuation:
                     arguments["_continue"] = continuation
@@ -675,8 +679,25 @@ class KubernetesCollector:
         return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
     def _check_elapsed(self, started: float, operation: str) -> None:
-        if self.monotonic_clock() - started > self.budgets.max_elapsed_seconds:
+        self._remaining_seconds(started, operation)
+
+    def _remaining_seconds(self, started: float, operation: str) -> float:
+        remaining = self.budgets.max_elapsed_seconds - (
+            self.monotonic_clock() - started
+        )
+        if remaining <= 0:
             raise TimeoutError(f"{operation} exceeded the collection time budget")
+        return remaining
+
+    def _remaining_request_timeout(
+        self, started: float, operation: str
+    ) -> float | tuple[float, float]:
+        remaining = self._remaining_seconds(started, operation)
+        if isinstance(self.request_timeout, tuple):
+            connect, read = self.request_timeout
+            scale = min(1.0, remaining / (connect + read))
+            return connect * scale, read * scale
+        return min(self.request_timeout, remaining)
 
     def _issue_from_exception(self, operation: str, error: Exception) -> _Issue:
         if isinstance(error, _MalformedResponse):

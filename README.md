@@ -342,7 +342,10 @@ Kubernetes collection defaults to 100 objects per page. Each paginated list is
 bounded to 16 pages; collection is additionally bounded to 256 EndpointSlices,
 10,000 endpoint records, 1,000 Pods, 256 NetworkPolicies, 2,048 policy rules,
 10,000 policy peer and port entries, and 15 elapsed seconds. Requests use a
-three-second connect timeout and ten-second read timeout. Pod evidence retains
+three-second connect timeout and ten-second read timeout, reduced to fit the
+remaining collection budget. The collector skips calls after budget expiry
+and discards responses that arrive too late. Synchronous transport behavior
+can still cause a request to return after its budget. Pod evidence retains
 only identity, required selector label keys, and the Pod Ready condition.
 NetworkPolicy projection omits annotations and unrelated metadata.
 Hubble collection defaults to a 60-second window and 100 flows, permits at most
