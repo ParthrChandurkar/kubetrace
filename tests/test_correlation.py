@@ -492,6 +492,88 @@ def test_ready_endpoint_and_all_matching_pods_unready_are_qualified() -> None:
     assert any("reads are not atomic" in item for item in report.limitations)
 
 
+@pytest.mark.parametrize(
+    ("publish", "pod_ready", "endpoint_ready", "expected", "conflict"),
+    [
+        (True, False, True, Outcome.NO_FINDING, False),
+        (False, False, True, Outcome.NO_FINDING, True),
+        (None, False, True, Outcome.NO_FINDING, True),
+        (True, True, True, Outcome.NO_FINDING, False),
+        (True, False, False, Outcome.FINDING, False),
+        (True, False, None, Outcome.INCONCLUSIVE, False),
+    ],
+)
+def test_publish_not_ready_respects_independent_readiness(
+    publish: bool | None,
+    pod_ready: bool,
+    endpoint_ready: bool | None,
+    expected: Outcome,
+    conflict: bool,
+) -> None:
+    value = fixture("service-ready-endpoint-hubble-drop.json")
+    if publish is not None:
+        value["service"]["spec"]["publishNotReadyAddresses"] = publish
+    value["podList"]["items"][0]["status"]["ready"] = pod_ready
+    value["endpointSliceList"]["items"][0]["endpoints"][0]["conditions"]["ready"] = (
+        endpoint_ready
+    )
+
+    report = diagnose(value)
+    payload = report_payload(report)
+
+    assert report.outcome is expected
+    assert (DiagnosticReason.EVIDENCE_CONFLICT in report.reasons) is conflict
+    assert any("matching dropped flows" in item for item in report.derived_findings)
+    assert any(
+        "reports a ready endpoint" in item and "Hubble" in item
+        for item in report.derived_findings
+    ) == (expected is Outcome.NO_FINDING)
+    assert payload["schemaVersion"] == "kubetrace.report/v2"
+    assert set(payload["service"]) == {"namespace", "name", "uid"}
+    if publish and expected is Outcome.NO_FINDING:
+        assert report.service is not None and report.service.publish_not_ready_addresses
+        assert any(
+            "publishNotReadyAddresses=true" in item.statement
+            for item in report.observed_evidence
+        )
+        assert any(
+            "Pod readiness or application-level success" in item
+            for item in report.limitations
+        )
+        assert any(
+            item.resource.startswith("PodList/") and "Ready=False" in item.statement
+            for item in report.observed_evidence
+        ) == (not pod_ready)
+        assert not any(
+            "Compare the conflicting source" in step
+            for step in report.investigation_guidance
+        )
+
+
+@pytest.mark.parametrize("incomplete", ["endpoints", "pods"])
+def test_publish_not_ready_does_not_compensate_for_incomplete_collection(
+    incomplete: str,
+) -> None:
+    value = fixture("service-ready-endpoint-hubble-drop.json")
+    value["service"]["spec"]["publishNotReadyAddresses"] = True
+    value["podList"]["items"][0]["status"]["ready"] = False
+    if incomplete == "endpoints":
+        value["endpointSliceList"]["metadata"]["continue"] = "next"
+    else:
+        value["collection"]["podListCollection"]["status"] = "incomplete"
+
+    report = diagnose(value)
+
+    assert report.outcome is (
+        Outcome.INCONCLUSIVE if incomplete == "endpoints" else Outcome.NO_FINDING
+    )
+    assert DiagnosticReason.EVIDENCE_CONFLICT not in report.reasons
+    assert not any("while PodList" in item for item in report.derived_findings)
+    assert any(
+        "reports a ready endpoint" in item for item in report.derived_findings
+    ) == (incomplete == "pods")
+
+
 def test_incomplete_hubble_collection_cannot_confirm_policy_drop() -> None:
     value = fixture("service-hubble-policy-drop.json")
     add_flow_collection(value, value["flows"], status="incomplete")

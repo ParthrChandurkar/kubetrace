@@ -541,6 +541,15 @@ def test_invalid_service_type_is_validation_error() -> None:
         normalize(evidence)
 
 
+@pytest.mark.parametrize("value", ["true", 1, None])
+def test_publish_not_ready_addresses_requires_boolean(value: object) -> None:
+    evidence = fixture_evidence(ready_values=[True])
+    evidence["service"]["spec"]["publishNotReadyAddresses"] = value
+
+    with pytest.raises(EvidenceValidationError, match="publishNotReadyAddresses"):
+        normalize(evidence)
+
+
 @pytest.mark.parametrize(
     "external_name", [None, "Bad Name", "UPPER.example", "bad..example"]
 )

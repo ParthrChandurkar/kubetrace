@@ -295,6 +295,11 @@ def _normalize_service(value: Any, errors: list[str]) -> Service:
     elif external_name_value is not None:
         errors.append("service.spec.externalName is only valid for ExternalName")
 
+    publish = spec.get("publishNotReadyAddresses", False)
+    if not isinstance(publish, bool):
+        errors.append("service.spec.publishNotReadyAddresses must be a boolean")
+        publish = False
+
     return Service(
         namespace=_dns_label(
             metadata.get("namespace"), "service.metadata.namespace", errors
@@ -304,6 +309,7 @@ def _normalize_service(value: Any, errors: list[str]) -> Service:
         service_type=service_type,
         selector=selector,
         external_name=external_name,
+        publish_not_ready_addresses=publish,
     )
 
 
@@ -1940,11 +1946,14 @@ def _evaluate_service_no_ready_endpoints(
             confirmed_causes=(),
             limitations=evidence.completeness_issues,
         )
+    service_statement = (
+        f"Service type is {service.service_type}; "
+        f"selector is {'absent' if service.selector is None else 'present'}"
+    )
+    if service.publish_not_ready_addresses:
+        service_statement += "; publishNotReadyAddresses=true"
     service_observation = ObservedEvidence(
-        statement=(
-            f"Service type is {service.service_type}; "
-            f"selector is {'absent' if service.selector is None else 'present'}"
-        ),
+        statement=service_statement,
         source=evidence.source,
         source_collected_at=evidence.source_collected_at,
         collected_at=evidence.collected_at,
@@ -2071,6 +2080,16 @@ def _evaluate_service_no_ready_endpoints(
                 *(
                     (f"{unknown_count} {unknown_label} unknown readiness.",)
                     if unknown_count
+                    else ()
+                ),
+                *(
+                    (
+                        "With publishNotReadyAddresses=true, Kubernetes controllers "
+                        "can mark endpoints ready even when Pods are unready. "
+                        "EndpointSlice readiness does not establish Pod readiness "
+                        "or application-level success.",
+                    )
+                    if service.publish_not_ready_addresses
                     else ()
                 ),
                 *policy_limitations,
@@ -2264,7 +2283,8 @@ def _readiness_cross_source_analysis(
     )
     if not matching or not all(pod.ready is False for pod in matching):
         return (), (), ()
-    reasons.add(DiagnosticReason.EVIDENCE_CONFLICT)
+    if not service.publish_not_ready_addresses:
+        reasons.add(DiagnosticReason.EVIDENCE_CONFLICT)
     observation = ObservedEvidence(
         statement=(
             f"Complete Pod snapshot contains {len(matching)} Service-selected Pods; "
@@ -2285,6 +2305,8 @@ def _readiness_cross_source_analysis(
         f"PodList/{service.namespace}@{pod_evidence.resource_version} reports every "
         "Service-selected Pod Ready=False."
     )
+    if service.publish_not_ready_addresses:
+        return (observation,), (finding,), ()
     return (
         (observation,),
         (finding,),

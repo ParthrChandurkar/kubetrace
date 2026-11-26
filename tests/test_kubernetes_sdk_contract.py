@@ -11,6 +11,7 @@ import pytest
 
 from kubetrace.engine import evaluate_service_no_ready_endpoints, normalize
 from kubetrace.kubernetes_collector import KubernetesCollector
+from kubetrace.models import DiagnosticReason
 from kubetrace.reporting import report_payload
 
 sdk = pytest.importorskip("kubernetes.client", reason="requires the Kubernetes extra")
@@ -98,8 +99,9 @@ def page(
 
 
 @pytest.mark.parametrize("with_item_types", [True, False], ids=["explicit", "omitted"])
+@pytest.mark.parametrize("publish", [False, True], ids=["default", "publish-unready"])
 def test_sdk_models_project_paginated_resources(
-    monkeypatch: pytest.MonkeyPatch, with_item_types: bool
+    monkeypatch: pytest.MonkeyPatch, with_item_types: bool, publish: bool
 ) -> None:
     def typed(kind: str, version: str, **fields: Any) -> dict[str, Any]:
         if with_item_types:
@@ -118,7 +120,7 @@ def test_sdk_models_project_paginated_resources(
         endpoints=[
             {
                 "addresses": ["192.0.2.80"],
-                "conditions": {"ready": False},
+                "conditions": {"ready": publish},
                 "targetRef": {
                     "kind": "Pod",
                     "name": "checkout-abc",
@@ -169,10 +171,13 @@ def test_sdk_models_project_paginated_resources(
         },
     )
     slice_kind = ("EndpointSliceList", "discovery.k8s.io/v1")
+    service_body = service()
+    if publish:
+        service_body["spec"]["publishNotReadyAddresses"] = True
     evidence, queries, models = collect_from_http(
         monkeypatch,
         [
-            (SERVICE, 200, service()),
+            (SERVICE, 200, service_body),
             (
                 SLICES,
                 200,
@@ -191,6 +196,10 @@ def test_sdk_models_project_paginated_resources(
     service_model, first, last, policies, pods = models
     assert isinstance(service_model, sdk.V1Service)
     assert (service_model.kind, service_model.api_version) == ("Service", "v1")
+    assert service_model.spec.publish_not_ready_addresses is (True if publish else None)
+    assert evidence["service"]["spec"].get("publishNotReadyAddresses") is (
+        True if publish else None
+    )
     assert isinstance(first, sdk.V1EndpointSliceList)
     assert (first.kind, first.api_version) == slice_kind
     assert first.metadata.resource_version == "120"
@@ -221,7 +230,7 @@ def test_sdk_models_project_paginated_resources(
     endpoint = evidence["endpointSliceList"]["items"][0]["endpoints"][0]
     assert endpoint == {
         "addresses": ["192.0.2.80"],
-        "conditions": {"ready": False},
+        "conditions": {"ready": publish},
         "targetRef": {"kind": "Pod", "namespace": "shop", "name": "checkout-abc"},
     }
     assert evidence["podList"]["metadata"]["resourceVersion"] == "122"
@@ -242,10 +251,22 @@ def test_sdk_models_project_paginated_resources(
         "except": ["198.51.100.128/25"],
     }
     assert policy["egress"][0]["ports"] == [{"protocol": "UDP", "port": 53}]
-    report = report_payload(evaluate_service_no_ready_endpoints(normalize(evidence)))
+    normalized = normalize(evidence)
+    assert normalized.service is not None
+    assert normalized.service.publish_not_ready_addresses is publish
+    diagnostic = evaluate_service_no_ready_endpoints(normalized)
+    report = report_payload(diagnostic)
     assert report["schemaVersion"] == "kubetrace.report/v2"
-    assert report["outcome"] == "finding"
-    assert any("Ready=False" in cause for cause in report["confirmedCauses"])
+    if publish:
+        assert report["outcome"] == "no_finding"
+        assert DiagnosticReason.EVIDENCE_CONFLICT not in diagnostic.reasons
+        assert any(
+            "publishNotReadyAddresses=true" in item for item in report["limitations"]
+        )
+        assert any("while PodList" in item for item in report["derivedFindings"])
+    else:
+        assert report["outcome"] == "finding"
+        assert any("Ready=False" in cause for cause in report["confirmedCauses"])
 
 
 def test_empty_lists_decode_and_remain_complete(

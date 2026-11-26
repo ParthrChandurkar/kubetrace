@@ -128,10 +128,17 @@ def _guidance(report: DiagnosticReport, evidence: EvidenceBundle) -> tuple[str, 
                 "labels and Ready conditions with the associated EndpointSlices."
             )
     elif report.outcome is Outcome.NO_FINDING:
-        fallback.append(
-            f"No endpoint-readiness correction is indicated for Service {identity}; "
-            "continue with the other reported network evidence."
-        )
+        if service.publish_not_ready_addresses:
+            fallback.append(
+                f"Check backend readiness independently for Service {identity}. "
+                "Published EndpointSlice readiness alone cannot establish it."
+            )
+        else:
+            fallback.append(
+                "No endpoint-readiness correction is indicated for "
+                f"Service {identity}; continue with the other reported network "
+                "evidence."
+            )
     elif report.outcome is Outcome.INCONCLUSIVE:
         collection.append(
             f"Resolve the reported missing or inconsistent evidence and recollect "

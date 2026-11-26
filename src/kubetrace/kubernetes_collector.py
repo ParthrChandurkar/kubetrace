@@ -953,6 +953,11 @@ def _project_service(value: Any) -> dict[str, Any]:
         "type": _required_string_attribute(spec, "type"),
         "selector": dict(selector) if selector is not None else None,
     }
+    publish = getattr(spec, "publish_not_ready_addresses", None)
+    if publish is not None:
+        if not isinstance(publish, bool):
+            raise _MalformedResponse
+        projected_spec["publishNotReadyAddresses"] = publish
     external_name = getattr(spec, "external_name", None)
     if external_name is not None and not isinstance(external_name, str):
         raise _MalformedResponse

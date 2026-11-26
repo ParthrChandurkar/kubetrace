@@ -54,6 +54,7 @@ class Service:
     service_type: str
     selector: tuple[tuple[str, str], ...] | None
     external_name: str | None
+    publish_not_ready_addresses: bool = False
 
     @property
     def identity(self) -> str:

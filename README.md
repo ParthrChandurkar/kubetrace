@@ -196,6 +196,12 @@ complete list or a list containing only explicitly unready endpoints produces a
 finding. Duplicate logical endpoints are deduplicated; contradictory readiness
 for one identity is inconclusive.
 
+With `spec.publishNotReadyAddresses: true`, Kubernetes can publish an endpoint
+as ready even when its Pod reports `Ready=False`. KubeTrace reports the Service
+setting and the separate readiness observations. The rule still evaluates the
+EndpointSlice readiness it observed. A published-ready endpoint alone cannot
+establish that the Pod is ready or application traffic succeeds.
+
 The rule applies to selectorless Services without treating the missing selector
 as a failure. It is not applicable to `ExternalName` Services. The rule observes
 endpoint readiness; it does not confirm why the condition exists.
