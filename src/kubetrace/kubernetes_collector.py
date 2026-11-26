@@ -46,7 +46,7 @@ class NetworkingApiClient(Protocol):
 
 @dataclass(frozen=True)
 class CollectionBudgets:
-    """Hard bounds for one Kubernetes metadata collection."""
+    """Page and retained-object limits, plus a request admission budget."""
 
     max_pages: int = MAX_COLLECTION_PAGES
     max_endpoint_slices: int = MAX_ENDPOINT_SLICES
@@ -691,13 +691,15 @@ class KubernetesCollector:
 
     def _remaining_request_timeout(
         self, started: float, operation: str
-    ) -> float | tuple[float, float]:
+    ) -> tuple[float, float]:
         remaining = self._remaining_seconds(started, operation)
-        if isinstance(self.request_timeout, tuple):
-            connect, read = self.request_timeout
-            scale = min(1.0, remaining / (connect + read))
-            return connect * scale, read * scale
-        return min(self.request_timeout, remaining)
+        if not isinstance(self.request_timeout, tuple):
+            # SDK 34.1 does not translate a scalar float into an HTTP timeout.
+            per_phase = min(self.request_timeout, remaining) / 2
+            return per_phase, per_phase
+        connect, read = self.request_timeout
+        scale = min(1.0, remaining / (connect + read))
+        return connect * scale, read * scale
 
     def _issue_from_exception(self, operation: str, error: Exception) -> _Issue:
         if isinstance(error, _MalformedResponse):

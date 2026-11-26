@@ -167,14 +167,20 @@ def _create_kubernetes_session(
 
     api_client: Any | None = None
     try:
-        config_arguments: dict[str, Any] = {"persist_config": False}
+        configuration = client.Configuration()
+        config_arguments: dict[str, Any] = {
+            "client_configuration": configuration,
+            "persist_config": False,
+        }
         if kubeconfig is not None:
             config_arguments["config_file"] = kubeconfig
         if context is not None:
             config_arguments["context"] = context
         config.load_kube_config(**config_arguments)
 
-        api_client = client.ApiClient()
+        # The SDK otherwise inherits urllib3's retry policy for each request.
+        configuration.retries = False
+        api_client = client.ApiClient(configuration=configuration)
         collector = KubernetesCollector(
             core_api=client.CoreV1Api(api_client),
             discovery_api=client.DiscoveryV1Api(api_client),

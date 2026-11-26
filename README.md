@@ -28,10 +28,11 @@ The Kubernetes collector uses only `read_namespaced_service`,
 `list_namespaced_endpoint_slice`, `list_namespaced_pod`, and
 `list_namespaced_network_policy`. It follows
 pagination, requires a consistent non-empty resource version for each list, and
-applies bounded page, object, timeout, and elapsed-time limits. Pod collection
-is attempted only after complete EndpointSlice evidence establishes zero ready
-endpoints for a selector-based Service or when NetworkPolicy selection must be
-evaluated. Partial or failed evidence is never treated as proof of a cause.
+applies page and object limits, request timeouts, and an admission budget.
+Pod collection is attempted only after complete EndpointSlice evidence
+establishes zero ready endpoints for a selector-based Service or when
+NetworkPolicy selection must be evaluated. Partial or failed evidence is never
+treated as proof of a cause.
 
 ## Prerequisites and installation
 
@@ -348,16 +349,24 @@ Fixture input is limited to 1,048,576 bytes, 256 EndpointSlices, 10,000 endpoint
 records, 1,000 Pods, 256 NetworkPolicies, 2,048 policy rules, 10,000 policy peer
 and port entries, 1,000 flows, and 50 accumulated validation errors.
 
-Kubernetes collection defaults to 100 objects per page. Each paginated list is
-bounded to 16 pages; collection is additionally bounded to 256 EndpointSlices,
-10,000 endpoint records, 1,000 Pods, 256 NetworkPolicies, 2,048 policy rules,
-10,000 policy peer and port entries, and 15 elapsed seconds. Requests use a
-three-second connect timeout and ten-second read timeout, reduced to fit the
-remaining collection budget. The collector skips calls after budget expiry
-and discards responses that arrive too late. Synchronous transport behavior
-can still cause a request to return after its budget. Pod evidence retains
-only identity, required selector label keys, and the Pod Ready condition.
-NetworkPolicy projection omits annotations and unrelated metadata.
+Kubernetes collection requests 100 objects per page and admits up to 16 pages
+per list. It retains at most 256 EndpointSlices, 10,000 endpoint records,
+1,000 Pods, 256 NetworkPolicies, 2,048 policy rules, and 10,000 policy peer and
+port entries. The SDK buffers and decodes each response before KubeTrace checks
+these object limits. They bound retained evidence and provide no response-byte
+or peak-memory cap.
+
+The 15-second collection budget starts after kubeconfig loading and client
+initialization. KubeTrace checks the budget before each SDK call and discards
+responses returned after expiry. The CLI disables automatic HTTP retries for
+these API requests. Connect and read timeouts default to three and ten seconds
+and shrink to fit the remaining budget. The read timeout measures inactivity
+between reads. Synchronous calls can overrun the budget, including during DNS
+resolution, credential refresh, response reads, or decoding.
+
+Pod evidence retains only identity, required selector label keys, and the Pod
+Ready condition. NetworkPolicy projection omits annotations and unrelated
+metadata.
 Hubble collection defaults to a 60-second window and 100 flows, permits at most
 3,600 seconds and 1,000 flows, uses a ten-second command timeout, and accepts at
 most 1,048,576 output bytes. The collector caps stdout while reading, discards

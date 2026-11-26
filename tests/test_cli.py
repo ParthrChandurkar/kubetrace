@@ -330,6 +330,7 @@ def test_invalid_traffic_arguments_do_not_initialize_kubernetes(capsys) -> None:
 
 def test_kubernetes_session_loads_config_without_persistence(monkeypatch) -> None:
     config_calls: list[dict[str, Any]] = []
+    configuration = SimpleNamespace(retries=None)
     api_client = SimpleNamespace(closed=False)
     api_client.close = lambda: setattr(api_client, "closed", True)
     core_api = object()
@@ -341,7 +342,10 @@ def test_kubernetes_session_loads_config_without_persistence(monkeypatch) -> Non
         load_kube_config=lambda **kwargs: config_calls.append(kwargs)
     )
     kubernetes.client = SimpleNamespace(
-        ApiClient=lambda: api_client,
+        Configuration=lambda: configuration,
+        ApiClient=lambda **kwargs: api_client
+        if kwargs["configuration"] is configuration
+        else None,
         CoreV1Api=lambda value: core_api if value is api_client else None,
         DiscoveryV1Api=lambda value: discovery_api if value is api_client else None,
         NetworkingV1Api=lambda value: networking_api if value is api_client else None,
@@ -355,10 +359,12 @@ def test_kubernetes_session_loads_config_without_persistence(monkeypatch) -> Non
     assert config_calls == [
         {
             "persist_config": False,
+            "client_configuration": configuration,
             "config_file": "test-config",
             "context": "test-context",
         }
     ]
+    assert configuration.retries is False
     assert session.collector.core_api is core_api
     assert session.collector.discovery_api is discovery_api
     assert session.collector.networking_api is networking_api
@@ -372,6 +378,7 @@ def test_kubernetes_mode_runs_with_mocked_config_and_api_clients(
     monkeypatch, capsys
 ) -> None:
     config_calls: list[dict[str, Any]] = []
+    configuration = SimpleNamespace()
     service_calls: list[dict[str, Any]] = []
     pod_calls: list[dict[str, Any]] = []
     slice_calls: list[dict[str, Any]] = []
@@ -436,7 +443,8 @@ def test_kubernetes_mode_runs_with_mocked_config_and_api_clients(
         load_kube_config=lambda **kwargs: config_calls.append(kwargs)
     )
     kubernetes.client = SimpleNamespace(
-        ApiClient=lambda: api_client,
+        Configuration=lambda: configuration,
+        ApiClient=lambda **kwargs: api_client,
         CoreV1Api=lambda value: CoreApi() if value is api_client else None,
         DiscoveryV1Api=lambda value: DiscoveryApi() if value is api_client else None,
         NetworkingV1Api=lambda value: NetworkingApi() if value is api_client else None,
@@ -458,7 +466,13 @@ def test_kubernetes_mode_runs_with_mocked_config_and_api_clients(
     payload = json.loads(capsys.readouterr().out)
     assert exit_status == 0
     assert payload["outcome"] == "finding"
-    assert config_calls == [{"persist_config": False, "context": "test-context"}]
+    assert config_calls == [
+        {
+            "client_configuration": configuration,
+            "persist_config": False,
+            "context": "test-context",
+        }
+    ]
     assert service_calls == [
         {"name": "checkout", "namespace": "shop", "_request_timeout": (3.0, 10.0)}
     ]
@@ -496,7 +510,7 @@ def test_kubernetes_configuration_exception_does_not_leak_details(
 
     kubernetes = ModuleType("kubernetes")
     kubernetes.config = SimpleNamespace(load_kube_config=fail_to_load)
-    kubernetes.client = SimpleNamespace()
+    kubernetes.client = SimpleNamespace(Configuration=SimpleNamespace)
     monkeypatch.setitem(sys.modules, "kubernetes", kubernetes)
 
     with pytest.raises(_KubernetesSetupError) as raised:

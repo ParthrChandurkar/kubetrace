@@ -9,8 +9,9 @@ from typing import Any
 
 import pytest
 
+from kubetrace.cli import _create_kubernetes_session
 from kubetrace.engine import evaluate_service_no_ready_endpoints, normalize
-from kubetrace.kubernetes_collector import KubernetesCollector
+from kubetrace.kubernetes_collector import CollectionBudgets, KubernetesCollector
 from kubetrace.models import DiagnosticReason
 from kubetrace.reporting import report_payload
 
@@ -26,12 +27,18 @@ HOST = "https://kubetrace-test.invalid"
 def collect_from_http(
     monkeypatch: pytest.MonkeyPatch,
     responses: list[tuple[str, int, dict[str, Any]]],
+    *,
+    request_timeout: float | tuple[float, float] = (3.0, 10.0),
+    budgets: CollectionBudgets | None = None,
+    seconds_per_response: float = 0.0,
+    timeouts: list[tuple[float, float]] | None = None,
 ) -> tuple[Mapping[str, Any], list[dict[str, Any]], list[Any]]:
     from urllib3.response import HTTPResponse
 
     remaining = iter(responses)
     queries: list[dict[str, Any]] = []
     decoded: list[Any] = []
+    elapsed = 0.0
     configuration = sdk.Configuration()
     configuration.host = HOST
     with sdk.ApiClient(configuration=configuration) as api:
@@ -43,10 +50,16 @@ def collect_from_http(
             return model
 
         def request(method: str, url: str, **options: Any) -> HTTPResponse:
+            nonlocal elapsed
             expected_path, status, body = next(remaining)
             assert method == "GET"
             assert url == HOST + expected_path
             queries.append(dict(options.get("fields") or ()))
+            timeout = options["timeout"]
+            if timeouts is not None and timeout is not None:
+                timeouts.append((timeout.connect_timeout, timeout.read_timeout))
+            assert options["preload_content"] is True
+            elapsed += seconds_per_response
             return HTTPResponse(
                 body=json.dumps(body).encode("utf-8"),
                 status=status,
@@ -64,7 +77,9 @@ def collect_from_http(
             service_name="checkout",
             clock=lambda: datetime(2026, 10, 26, 12, tzinfo=UTC),
             page_size=1,
-            monotonic_clock=lambda: 0.0,
+            request_timeout=request_timeout,
+            budgets=budgets,
+            monotonic_clock=lambda: elapsed,
         )
         evidence = collector.collect()
         assert len(queries) == len(responses)
@@ -351,3 +366,144 @@ def test_sdk_forbidden_response_is_sanitized(monkeypatch: pytest.MonkeyPatch) ->
         (issue["code"], issue["status"]) for issue in report["collectionIssues"]
     ] == [("forbidden", 403)]
     assert "synthetic confidential server detail" not in json.dumps(report)
+
+
+def test_production_transport_does_not_retry_read_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kubernetes import config
+    from urllib3.connectionpool import HTTPSConnectionPool
+    from urllib3.exceptions import ReadTimeoutError
+
+    attempts: list[tuple[float, float]] = []
+    elapsed = 100.0
+    kubeconfig = {
+        "clusters": [{"name": "test", "cluster": {"server": HOST}}],
+        "contexts": [{"name": "test", "context": {"cluster": "test", "user": "test"}}],
+        "current-context": "test",
+        "users": [{"name": "test", "user": {"token": "synthetic-token"}}],
+    }
+
+    def load(**kwargs: Any) -> None:
+        config.load_kube_config_from_dict(kubeconfig, **kwargs)
+
+    def fail_request(
+        pool: Any, connection: Any, method: str, url: str, **kwargs: Any
+    ) -> Any:
+        nonlocal elapsed
+        assert method == "GET"
+        assert url == SERVICE
+        assert kwargs["headers"]["authorization"] == "Bearer synthetic-token"
+        timeout = kwargs["timeout"]
+        attempts.append((timeout.connect_timeout, timeout.read_timeout))
+        elapsed += 2.0
+        raise ReadTimeoutError(pool, url, "synthetic confidential timeout detail")
+
+    # Exercise the SDK's real pool and retry loop with no socket operations.
+    monkeypatch.setattr(HTTPSConnectionPool, "_make_request", fail_request)
+    monkeypatch.setattr(config, "load_kube_config", load)
+    monkeypatch.setattr(sdk.Configuration, "_default", None)
+    for variable in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        monkeypatch.delenv(variable, raising=False)
+
+    session = _create_kubernetes_session("shop", "checkout", None, None)
+    try:
+        assert attempts == []
+        assert isinstance(session.collector, KubernetesCollector)
+        session.collector.monotonic_clock = lambda: elapsed
+        session.collector.budgets = CollectionBudgets(max_elapsed_seconds=2.0)
+        evidence = session.collector.collect()
+        assert len(attempts) == 1
+        assert attempts[0] == pytest.approx((6 / 13, 20 / 13))
+        api = session.collector.core_api.api_client
+        assert api.configuration.retries is False
+        assert api.configuration.verify_ssl is True
+        assert sdk.Configuration._default is None
+    finally:
+        session.close()
+
+    report = report_payload(evaluate_service_no_ready_endpoints(normalize(evidence)))
+    assert report["outcome"] == "inconclusive"
+    assert [issue["code"] for issue in report["collectionIssues"]] == ["timeout"]
+    assert "synthetic confidential timeout detail" not in json.dumps(report)
+
+
+def test_sdk_receives_remaining_budget_timeouts_for_all_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timeouts: list[tuple[float, float]] = []
+    collect_from_http(
+        monkeypatch,
+        [
+            (SERVICE, 200, service()),
+            (SLICES, 200, page("EndpointSliceList", "discovery.k8s.io/v1", "120", [])),
+            (
+                POLICIES,
+                200,
+                page("NetworkPolicyList", "networking.k8s.io/v1", "121", []),
+            ),
+            (PODS, 200, page("PodList", "v1", "122", [])),
+        ],
+        budgets=CollectionBudgets(max_elapsed_seconds=8),
+        seconds_per_response=1.0,
+        timeouts=timeouts,
+    )
+
+    assert len(timeouts) == 4
+    for timeout, remaining in zip(timeouts, (8, 7, 6, 5), strict=True):
+        assert timeout == pytest.approx((remaining * 3 / 13, remaining * 10 / 13))
+
+
+def test_scalar_request_timeout_reaches_sdk_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timeouts: list[tuple[float, float]] = []
+    evidence, _, _ = collect_from_http(
+        monkeypatch,
+        [(SERVICE, 200, service())],
+        request_timeout=1.5,
+        budgets=CollectionBudgets(max_elapsed_seconds=1),
+        seconds_per_response=1.0,
+        timeouts=timeouts,
+    )
+
+    assert timeouts == [(0.5, 0.5)]
+    assert evidence["collection"]["issues"][0]["code"] == "timeout"
+    assert "service" not in evidence
+
+
+def test_sdk_decodes_page_before_collector_applies_object_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evidence, _, decoded = collect_from_http(
+        monkeypatch,
+        [
+            (SERVICE, 200, service()),
+            (
+                SLICES,
+                200,
+                page(
+                    "EndpointSliceList",
+                    "discovery.k8s.io/v1",
+                    "120",
+                    [
+                        {
+                            "metadata": {
+                                "name": "checkout-a",
+                                "namespace": "shop",
+                                "labels": {"kubernetes.io/service-name": "checkout"},
+                            },
+                            "addressType": "IPv4",
+                            "endpoints": [],
+                        }
+                    ],
+                ),
+            ),
+        ],
+        budgets=CollectionBudgets(max_endpoint_slices=0),
+    )
+
+    assert isinstance(decoded[-1].items[0], sdk.V1EndpointSlice)
+    assert evidence["collection"]["status"] == "incomplete"
+    assert evidence["collection"]["issues"][0]["code"] == "slice_limit"
+    assert evidence["endpointSliceList"]["items"] == []
