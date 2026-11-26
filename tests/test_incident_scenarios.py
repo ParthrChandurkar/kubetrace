@@ -144,6 +144,9 @@ def test_scenario_f_generic_hubble_drop_is_not_attributed_to_policy(
         item.startswith("HubbleFlowWindow/") for item in evidence_resources(payload)
     )
     assert "do not attribute generic drops to policy" in terminal
+    assert not any(
+        "Cilium policy enforcement" in step for step in payload["investigationGuidance"]
+    )
 
 
 def test_scenario_g_incomplete_and_unidentified_evidence_is_inconclusive(
@@ -168,6 +171,8 @@ def test_scenario_g_incomplete_and_unidentified_evidence_is_inconclusive(
     )
     assert not any("Hubble explicitly" in item for item in payload["confirmedCauses"])
     assert "Resolve the reported missing or inconsistent evidence" in terminal
+    assert "Pod list access" in terminal
+    assert "Hubble CLI or Relay" in terminal
 
 
 def test_scenario_h_forwarded_flow_does_not_erase_independent_finding(
@@ -193,3 +198,4 @@ def test_scenario_h_forwarded_flow_does_not_erase_independent_finding(
         item.startswith("HubbleFlowWindow/") for item in evidence_resources(payload)
     )
     assert "Compare the conflicting source" in terminal
+    assert "Cilium policy enforcement" not in terminal

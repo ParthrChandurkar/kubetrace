@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from kubetrace.engine import run_diagnostic
+import pytest
+
+from kubetrace.engine import normalize, run_diagnostic
+from kubetrace.explainability import explain_report
 from kubetrace.models import DiagnosticReport, Outcome
 from kubetrace.reporting import report_payload, validation_error_payload
 
@@ -26,6 +30,65 @@ def fixture(name: str) -> dict[str, Any]:
 
 def diagnose(evidence: dict[str, Any]) -> DiagnosticReport:
     return run_diagnostic(StaticCollector(evidence))
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "service-selector-matches-no-pods.json",
+        "incident-explicit-policy-denial.json",
+        "incident-hubble-unattributed-drop.json",
+    ],
+)
+def test_rephrasing_diagnostic_prose_preserves_guidance(name: str) -> None:
+    evidence = fixture(name)
+    report = diagnose(evidence)
+    rewritten = replace(
+        report,
+        derived_findings=("Reworded observation",),
+        possible_causes=("Reworded hypothesis",),
+        confirmed_causes=("Reworded cause",),
+        limitations=("Reworded caveat",),
+        investigation_guidance=(),
+    )
+    result = explain_report(rewritten, normalize(evidence))
+    assert report.reasons
+    assert result.investigation_guidance == report.investigation_guidance
+    assert "reasons" not in report_payload(result)
+
+
+@pytest.mark.parametrize("association", ["missing", "conflicting"])
+def test_uncertain_pod_ip_association_gets_verification_guidance(
+    association: str,
+) -> None:
+    evidence = fixture("service-hubble-policy-drop.json")
+    endpoint = evidence["endpointSliceList"]["items"][0]["endpoints"][0]
+    if association == "missing":
+        del endpoint["targetRef"]
+    else:
+        endpoint["targetRef"]["name"] = "different-pod"
+    report = diagnose(evidence)
+    assert report.investigation_guidance[0].startswith(
+        "Verify Hubble endpoint identities"
+    )
+    assert not any(
+        "Cilium policy enforcement" in step for step in report.investigation_guidance
+    )
+    assert not any("policy-related" in cause for cause in report.confirmed_causes)
+
+
+def test_simultaneous_collection_gaps_fit_the_terminal_guidance_budget() -> None:
+    evidence = fixture("incident-incomplete-evidence.json")
+    evidence["collection"]["networkPolicyListCollection"] = {
+        "status": "incomplete",
+        "request": {"namespace": "shop"},
+    }
+    report = diagnose(evidence)
+
+    first, second, third = report.investigation_guidance[:3]
+    assert "endpoint-readiness conclusion" in first
+    assert "Pod and NetworkPolicy list access" in second
+    assert "Hubble CLI or Relay" in third
 
 
 def test_no_ready_endpoints_explains_evidence_and_next_step() -> None:

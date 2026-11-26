@@ -17,6 +17,7 @@ from kubetrace.models import (
     RULE_ID,
     CollectionIssue,
     CollectionScope,
+    DiagnosticReason,
     DiagnosticReport,
     Endpoint,
     EndpointSlice,
@@ -1440,7 +1441,7 @@ def _pod_matches_selector(pod: Pod, service: Service) -> bool:
 
 
 def _pod_cause_analysis(
-    evidence: EvidenceBundle, service: Service
+    evidence: EvidenceBundle, service: Service, reasons: set[DiagnosticReason]
 ) -> tuple[
     tuple[ObservedEvidence, ...],
     tuple[str, ...],
@@ -1503,6 +1504,7 @@ def _pod_cause_analysis(
     )
 
     if not pods:
+        reasons.add(DiagnosticReason.NO_PODS_OBSERVED)
         return (
             (observation,),
             ("The complete namespace-scoped Pod snapshot contains no Pods.",),
@@ -1514,6 +1516,7 @@ def _pod_cause_analysis(
             ),
         )
     if not matching:
+        reasons.add(DiagnosticReason.SELECTOR_MATCHES_NO_PODS)
         return (
             (observation,),
             (
@@ -1529,6 +1532,7 @@ def _pod_cause_analysis(
             ),
         )
     if ready_count:
+        reasons.add(DiagnosticReason.EVIDENCE_CONFLICT)
         return (
             (observation,),
             (
@@ -1558,6 +1562,7 @@ def _pod_cause_analysis(
                 snapshot_limitation,
             ),
         )
+    reasons.add(DiagnosticReason.MATCHING_PODS_UNREADY)
     return (
         (observation,),
         (
@@ -1715,7 +1720,7 @@ def _pod_policy_result(
 
 
 def _network_policy_analysis(
-    evidence: EvidenceBundle, service: Service
+    evidence: EvidenceBundle, service: Service, reasons: set[DiagnosticReason]
 ) -> tuple[
     tuple[ObservedEvidence, ...],
     tuple[str, ...],
@@ -1814,6 +1819,8 @@ def _network_policy_analysis(
         "plugin enforces NetworkPolicy."
     )
     if evidence.traffic is None:
+        if ingress_selected or egress_selected:
+            reasons.add(DiagnosticReason.POLICY_MAY_RESTRICT)
         possible = (
             ("NetworkPolicies may restrict traffic involving the Service Pods.",)
             if ingress_selected or egress_selected
@@ -1831,6 +1838,11 @@ def _network_policy_analysis(
         )
     traffic = evidence.traffic
     if traffic.peer.namespace is None and traffic.peer.ip is None:
+        selected = (
+            ingress_selected if traffic.direction == "ingress" else egress_selected
+        )
+        if selected:
+            reasons.add(DiagnosticReason.POLICY_MAY_RESTRICT)
         return (
             (observation,),
             (isolation,),
@@ -1848,6 +1860,8 @@ def _network_policy_analysis(
     denied = sum(result is False for result in results)
     unknown = sum(result is None for result in results)
     description = f"{traffic.protocol}/{traffic.port} {traffic.direction} traffic"
+    if denied or unknown:
+        reasons.add(DiagnosticReason.POLICY_MAY_RESTRICT)
     if denied == len(service_pods):
         return (
             (observation,),
@@ -1893,6 +1907,7 @@ def _network_policy_analysis(
 
 def _evaluate_service_no_ready_endpoints(
     evidence: EvidenceBundle,
+    reasons: set[DiagnosticReason],
 ) -> DiagnosticReport:
     """Evaluate SERVICE_NO_READY_ENDPOINTS from normalized evidence."""
 
@@ -2004,6 +2019,7 @@ def _evaluate_service_no_ready_endpoints(
     observations = (service_observation, endpoint_observation)
 
     if conflicts:
+        reasons.add(DiagnosticReason.EVIDENCE_CONFLICT)
         rendered = ", ".join(f"{kind}:{address}" for kind, address in conflicts)
         return DiagnosticReport(
             rule_id=RULE_ID,
@@ -2034,7 +2050,7 @@ def _evaluate_service_no_ready_endpoints(
                 policy_findings,
                 policy_causes,
                 policy_limitations,
-            ) = _network_policy_analysis(evidence, service)
+            ) = _network_policy_analysis(evidence, service, reasons)
         return DiagnosticReport(
             rule_id=RULE_ID,
             outcome=Outcome.NO_FINDING,
@@ -2094,7 +2110,7 @@ def _evaluate_service_no_ready_endpoints(
             possible_causes,
             confirmed_causes,
             limitations,
-        ) = _pod_cause_analysis(evidence, service)
+        ) = _pod_cause_analysis(evidence, service, reasons)
     if evidence.network_policy_evidence is None:
         policy_observations: tuple[ObservedEvidence, ...] = ()
         policy_findings: tuple[str, ...] = ()
@@ -2106,7 +2122,7 @@ def _evaluate_service_no_ready_endpoints(
             policy_findings,
             policy_causes,
             policy_limitations,
-        ) = _network_policy_analysis(evidence, service)
+        ) = _network_policy_analysis(evidence, service, reasons)
     return DiagnosticReport(
         rule_id=RULE_ID,
         outcome=Outcome.FINDING,
@@ -2217,7 +2233,7 @@ def _policy_correlation_state(
 
 
 def _readiness_cross_source_analysis(
-    evidence: EvidenceBundle, report: DiagnosticReport
+    evidence: EvidenceBundle, report: DiagnosticReport, reasons: set[DiagnosticReason]
 ) -> tuple[tuple[ObservedEvidence, ...], tuple[str, ...], tuple[str, ...]]:
     service = evidence.service
     pod_evidence = evidence.pod_evidence
@@ -2234,6 +2250,7 @@ def _readiness_cross_source_analysis(
     )
     if not matching or not all(pod.ready is False for pod in matching):
         return (), (), ()
+    reasons.add(DiagnosticReason.EVIDENCE_CONFLICT)
     observation = ObservedEvidence(
         statement=(
             f"Complete Pod snapshot contains {len(matching)} Service-selected Pods; "
@@ -2278,6 +2295,7 @@ def _normalized_datetime(value: str) -> datetime:
 
 def _hubble_analysis(
     evidence: EvidenceBundle,
+    reasons: set[DiagnosticReason],
 ) -> tuple[
     tuple[ObservedEvidence, ...],
     tuple[str, ...],
@@ -2315,6 +2333,7 @@ def _hubble_analysis(
                     endpoint.pod_identity
                 )
     if not pod_ids and not endpoint_pods:
+        reasons.add(DiagnosticReason.HUBBLE_ASSOCIATION_UNCERTAIN)
         limitations.append(
             "Complete Service-selected Pod identities or associated EndpointSlice "
             "IPs are required for Hubble correlation."
@@ -2369,6 +2388,8 @@ def _hubble_analysis(
             (basis, unverified) for basis, _, unverified in matches if basis
         )
         if not matched_candidates:
+            if any(not _flow_endpoint_identified(endpoint) for endpoint in candidates):
+                reasons.add(DiagnosticReason.HUBBLE_ASSOCIATION_UNCERTAIN)
             unmatched += 1
             continue
         basis = tuple(
@@ -2438,6 +2459,7 @@ def _hubble_analysis(
     possible: list[str] = []
     confirmed: list[str] = []
     if not window_overlaps:
+        reasons.add(DiagnosticReason.EVIDENCE_CONFLICT)
         findings.append(
             "The Hubble window does not overlap the Kubernetes metadata snapshot, "
             "so its flows were not correlated."
@@ -2455,6 +2477,7 @@ def _hubble_analysis(
         findings.append(f"Hubble reported {forwarded} matching forwarded flows.")
         limitations.append("A forwarded flow does not prove application-level success.")
     if dropped:
+        reasons.add(DiagnosticReason.HUBBLE_DROP)
         findings.append(f"Hubble reported {dropped} matching dropped flows.")
         possible.append(
             "Observed packet drops may explain the described communication failure."
@@ -2466,6 +2489,7 @@ def _hubble_analysis(
         )
         findings.append(statement)
         if not flow_evidence.completeness_issues and confirmable_policy_drops:
+            reasons.add(DiagnosticReason.HUBBLE_POLICY_DROP)
             confirmed.append(
                 f"Hubble explicitly classified {confirmable_policy_drops} fully "
                 "correlated matching drops as policy-related."
@@ -2482,11 +2506,13 @@ def _hubble_analysis(
             "to NetworkPolicy."
         )
     if ambiguous:
+        reasons.add(DiagnosticReason.HUBBLE_ASSOCIATION_UNCERTAIN)
         limitations.append(
             f"{ambiguous} flows had conflicting Pod-identity and EndpointSlice-IP "
             "associations and were not correlated."
         )
     if any(item.association_unverified for item in correlated):
+        reasons.add(DiagnosticReason.HUBBLE_ASSOCIATION_UNCERTAIN)
         limitations.append(
             "Some matching flows had no complete EndpointSlice Pod reference to "
             "verify the Pod/IP pair and cannot confirm policy attribution."
@@ -2519,6 +2545,7 @@ def _hubble_analysis(
             "or application request succeeded."
         )
     if forwarded and endpoint_states and True not in endpoint_states:
+        reasons.add(DiagnosticReason.EVIDENCE_CONFLICT)
         findings.append(
             f"Hubble reports forwarded traffic correlated to {service.identity}, "
             "while its EndpointSlice snapshot contains zero ready endpoints."
@@ -2574,6 +2601,7 @@ def _hubble_analysis(
                 "but Hubble did not establish a corresponding policy drop."
             )
         if forwarded:
+            reasons.add(DiagnosticReason.EVIDENCE_CONFLICT)
             findings.append(
                 f"{policy_resource} does not allow the described traffic, while "
                 "Hubble reports relevant forwarded flows."
@@ -2583,6 +2611,7 @@ def _hubble_analysis(
                 "enforcement and snapshot timing remain unverified."
             )
     elif policy_state == "allowed" and policy_drops:
+        reasons.add(DiagnosticReason.EVIDENCE_CONFLICT)
         findings.append(
             f"{policy_resource} allows the described traffic for all observed "
             "Service-selected Pods, while Hubble reports explicit policy-denial "
@@ -2604,12 +2633,23 @@ def _hubble_analysis(
 def evaluate_service_no_ready_endpoints(evidence: EvidenceBundle) -> DiagnosticReport:
     """Evaluate the primary rule and enrich it with optional Hubble evidence."""
 
-    report = _evaluate_service_no_ready_endpoints(evidence)
+    reasons: set[DiagnosticReason] = set()
+    for source, reason in (
+        (evidence.pod_evidence, DiagnosticReason.POD_COLLECTION_INCOMPLETE),
+        (
+            evidence.network_policy_evidence,
+            DiagnosticReason.POLICY_COLLECTION_INCOMPLETE,
+        ),
+        (evidence.flow_evidence, DiagnosticReason.HUBBLE_COLLECTION_INCOMPLETE),
+    ):
+        if source is not None and source.completeness_issues:
+            reasons.add(reason)
+    report = _evaluate_service_no_ready_endpoints(evidence, reasons)
     observations, findings, possible, confirmed, limitations = _hubble_analysis(
-        evidence
+        evidence, reasons
     )
     readiness_observations, readiness_findings, readiness_limitations = (
-        _readiness_cross_source_analysis(evidence, report)
+        _readiness_cross_source_analysis(evidence, report, reasons)
     )
     issues = (
         evidence.flow_evidence.collection_issues
@@ -2617,10 +2657,11 @@ def evaluate_service_no_ready_endpoints(evidence: EvidenceBundle) -> DiagnosticR
         else ()
     )
     summary = report.summary
-    if any("matching dropped flows" in finding for finding in findings):
+    if DiagnosticReason.HUBBLE_DROP in reasons:
         summary = f"{summary}; correlated Hubble drops were observed"
     enriched = replace(
         report,
+        reasons=frozenset(reasons),
         summary=summary,
         collection_issues=(*report.collection_issues, *issues),
         observed_evidence=(

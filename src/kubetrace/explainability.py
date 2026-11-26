@@ -6,6 +6,7 @@ from dataclasses import replace
 
 from kubetrace.models import (
     DiagnosticExplanation,
+    DiagnosticReason,
     DiagnosticReport,
     EvidenceBundle,
     Outcome,
@@ -23,15 +24,6 @@ _MISSING_MARKERS = (
     "unknown",
     "unresolved",
     "unavailable",
-)
-
-_CONTRADICTION_MARKERS = (
-    "conflicting",
-    "disagree",
-    "inconsistent",
-    "not atomic",
-    "does not overlap",
-    "different packets or moments",
 )
 
 
@@ -92,129 +84,133 @@ def _does_not_establish(report: DiagnosticReport) -> tuple[str, ...]:
 
 
 def _guidance(report: DiagnosticReport, evidence: EvidenceBundle) -> tuple[str, ...]:
-    steps: list[str] = []
+    collection: list[str] = []
+    verification: list[str] = []
+    observed: list[str] = []
+    possible: list[str] = []
+    fallback: list[str] = []
     service = evidence.service
     identity = (
         service.identity
         if service is not None
         else f"{evidence.scope.namespace}/{evidence.scope.service_name}"
     )
-    findings = " ".join(report.derived_findings)
-    limitations = " ".join(report.limitations).lower()
-    confirmed = " ".join(report.confirmed_causes)
+    reasons = report.reasons
 
     if service is None:
         if any(
             issue.code in {"forbidden", "unauthorized"}
             for issue in report.collection_issues
         ):
-            steps.append(
+            collection.append(
                 "Verify that the active Kubernetes identity can get the target "
                 "Service and list the required namespace-scoped resources."
             )
         else:
-            steps.append(
+            collection.append(
                 "Verify Kubernetes client configuration, authentication, and API "
                 f"connectivity, then recollect Service {identity}."
             )
     elif report.outcome is Outcome.NOT_APPLICABLE:
-        steps.append(
+        observed.append(
             f"Investigate DNS resolution and destination reachability for "
             f"ExternalName Service {identity}; EndpointSlice readiness is not used."
         )
     elif report.outcome is Outcome.FINDING:
         if service.selector is None:
-            steps.append(
+            fallback.append(
                 f"Inspect the manually managed EndpointSlices for selectorless "
                 f"Service {identity}, including addresses and readiness conditions."
             )
         else:
-            steps.append(
+            fallback.append(
                 f"Inspect Pods selected by Service {identity} and compare their "
                 "labels and Ready conditions with the associated EndpointSlices."
             )
     elif report.outcome is Outcome.NO_FINDING:
-        steps.append(
+        fallback.append(
             f"No endpoint-readiness correction is indicated for Service {identity}; "
             "continue with the other reported network evidence."
         )
     elif report.outcome is Outcome.INCONCLUSIVE:
-        steps.append(
+        collection.append(
             f"Resolve the reported missing or inconsistent evidence and recollect "
             f"Service {identity} before drawing an endpoint-readiness conclusion."
         )
 
-    if "matches none" in findings:
-        steps.append(
+    if DiagnosticReason.SELECTOR_MATCHES_NO_PODS in reasons:
+        observed.append(
             f"Compare the selector on Service {identity} with labels on the intended "
             "Pods and correct only the owning configuration after verification."
         )
-    elif "contains no Pods" in findings:
-        steps.append(
+    elif DiagnosticReason.NO_PODS_OBSERVED in reasons:
+        observed.append(
             f"Inspect the workload controllers expected to create Pods in namespace "
             f"{evidence.scope.namespace}."
         )
-    if "Ready=False" in confirmed or "Ready=False" in findings:
-        steps.append(
+    if DiagnosticReason.MATCHING_PODS_UNREADY in reasons:
+        observed.append(
             "Inspect the matching Pods' Ready conditions, readiness probes, events, "
             "and container status to determine why readiness is failing."
         )
 
-    policy_restriction = any(
-        phrase in findings
-        for phrase in (
-            "does not allow the described",
-            "NetworkPolicy selects",
-            "policy-denial",
-        )
-    ) or any("NetworkPolicy" in cause for cause in report.possible_causes)
-    if evidence.network_policy_evidence is not None and policy_restriction:
+    if DiagnosticReason.POLICY_MAY_RESTRICT in reasons:
         direction = (
             evidence.traffic.direction if evidence.traffic is not None else "relevant"
         )
-        steps.append(
+        possible.append(
             f"Inspect the applicable NetworkPolicy {direction} selectors, peers, "
             "protocols, and ports for the Service-selected Pods."
         )
 
-    pod_evidence = evidence.pod_evidence
-    if pod_evidence is not None and pod_evidence.completeness_issues:
-        steps.append(
+    pod_incomplete = DiagnosticReason.POD_COLLECTION_INCOMPLETE in reasons
+    policy_incomplete = DiagnosticReason.POLICY_COLLECTION_INCOMPLETE in reasons
+    if pod_incomplete and policy_incomplete:
+        collection.append(
+            "Resolve the reported Pod and NetworkPolicy list access, pagination, "
+            "or consistency issues and repeat both bounded collections."
+        )
+    elif pod_incomplete:
+        collection.append(
             "Resolve the reported Pod list access, pagination, or consistency "
             "issue and repeat the bounded Pod collection."
         )
 
-    policy_evidence = evidence.network_policy_evidence
-    if policy_evidence is not None and policy_evidence.completeness_issues:
-        steps.append(
+    elif policy_incomplete:
+        collection.append(
             "Resolve the reported NetworkPolicy list access, pagination, or "
             "consistency issue and repeat the bounded policy collection."
         )
 
-    if "Hubble explicitly classified" in confirmed:
-        steps.append(
+    if DiagnosticReason.HUBBLE_POLICY_DROP in reasons:
+        observed.insert(
+            0,
             "Inspect the correlated Hubble drop reason, direction, identities, and "
-            "ports, then verify the Cilium policy enforcement state for that path."
+            "ports, then verify the Cilium policy enforcement state for that path.",
         )
-    elif "matching dropped flows" in findings:
-        steps.append(
+    elif DiagnosticReason.HUBBLE_DROP in reasons:
+        observed.append(
             "Inspect the correlated Hubble drop reasons and flow identities; do not "
             "attribute generic drops to policy without explicit denial metadata."
         )
 
-    flow_evidence = evidence.flow_evidence
-    if flow_evidence is not None and flow_evidence.completeness_issues:
-        steps.append(
+    if DiagnosticReason.HUBBLE_COLLECTION_INCOMPLETE in reasons:
+        collection.append(
             "Verify Hubble CLI or Relay availability and repeat the bounded flow "
             "collection after resolving its reported completeness issues."
         )
 
-    if any(marker in limitations for marker in _CONTRADICTION_MARKERS):
-        steps.append(
+    if DiagnosticReason.EVIDENCE_CONFLICT in reasons:
+        verification.append(
             "Compare the conflicting source resource versions and timestamps, then "
             "recollect the sources in a tighter window before choosing a cause."
         )
-    return _unique(steps)
+    if DiagnosticReason.HUBBLE_ASSOCIATION_UNCERTAIN in reasons:
+        verification.append(
+            "Verify Hubble endpoint identities against the Pod references and IPs "
+            "in the associated EndpointSlices before attributing drops to policy."
+        )
+    return _unique([*collection, *verification, *observed, *possible, *fallback])
 
 
 def explain_report(

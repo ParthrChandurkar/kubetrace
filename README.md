@@ -297,6 +297,8 @@ missing or incomplete evidence. Guidance is selected from the actual outcome
 and collected sources; it does not prescribe actions for evidence that was not
 observed. The terminal view prints the summary followed by at most three
 `NEXT:` steps, while JSON retains the complete explanation and guidance.
+Collection gaps and conflicting evidence take priority over follow-up steps
+for observations and possible causes.
 
 For example, a no-ready-endpoints report with matching unready Pods can include:
 

@@ -267,6 +267,22 @@ class DiagnosticExplanation:
     missing_evidence: tuple[str, ...]
 
 
+class DiagnosticReason(StrEnum):
+    """Internal conditions used to select investigation guidance."""
+
+    POD_COLLECTION_INCOMPLETE = "pod_collection_incomplete"
+    POLICY_COLLECTION_INCOMPLETE = "policy_collection_incomplete"
+    HUBBLE_COLLECTION_INCOMPLETE = "hubble_collection_incomplete"
+    EVIDENCE_CONFLICT = "evidence_conflict"
+    NO_PODS_OBSERVED = "no_pods_observed"
+    SELECTOR_MATCHES_NO_PODS = "selector_matches_no_pods"
+    MATCHING_PODS_UNREADY = "matching_pods_unready"
+    POLICY_MAY_RESTRICT = "policy_may_restrict"
+    HUBBLE_POLICY_DROP = "hubble_policy_drop"
+    HUBBLE_DROP = "hubble_drop"
+    HUBBLE_ASSOCIATION_UNCERTAIN = "hubble_association_uncertain"
+
+
 @dataclass(frozen=True)
 class DiagnosticReport:
     rule_id: str
@@ -282,3 +298,4 @@ class DiagnosticReport:
     limitations: tuple[str, ...]
     explanation: DiagnosticExplanation | None = None
     investigation_guidance: tuple[str, ...] = ()
+    reasons: frozenset[DiagnosticReason] = frozenset()
