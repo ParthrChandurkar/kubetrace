@@ -928,6 +928,15 @@ def _required_string_attribute(value: Any, name: str) -> str:
     return result
 
 
+def _list_item_type(value: Any, kind: str, version: str) -> dict[str, str]:
+    # A validated, typed list identifies its items even when TypeMeta is omitted.
+    for attribute, expected in (("kind", kind), ("api_version", version)):
+        actual = getattr(value, attribute, None)
+        if actual is not None and actual != expected:
+            raise _MalformedResponse
+    return {"kind": kind, "apiVersion": version}
+
+
 def _project_service(value: Any) -> dict[str, Any]:
     metadata = _required_attribute(value, "metadata")
     spec = _required_attribute(value, "spec")
@@ -998,8 +1007,7 @@ def _project_endpoint_slice(value: Any) -> dict[str, Any]:
     if service_name is not None and not isinstance(service_name, str):
         raise _MalformedResponse
     projected = {
-        "apiVersion": _required_string_attribute(value, "api_version"),
-        "kind": _required_string_attribute(value, "kind"),
+        **_list_item_type(value, "EndpointSlice", "discovery.k8s.io/v1"),
         "addressType": _required_string_attribute(value, "address_type"),
         "metadata": {
             "namespace": _required_string_attribute(metadata, "namespace"),
@@ -1094,7 +1102,7 @@ def _project_policy_peer(value: Any) -> dict[str, Any]:
     if namespace_selector is not None:
         result["namespaceSelector"] = _project_label_selector(namespace_selector)
     if ip_block is not None:
-        exceptions = getattr(ip_block, "except_", None) or []
+        exceptions = getattr(ip_block, "_except", None) or []
         if not isinstance(exceptions, list) or not all(
             isinstance(item, str) for item in exceptions
         ):
@@ -1159,14 +1167,13 @@ def _project_network_policy(value: Any) -> dict[str, Any]:
         "podSelector": _project_label_selector(
             _required_attribute(spec, "pod_selector")
         ),
-        "ingress": [_project_policy_rule(rule, "from_", "from") for rule in ingress],
+        "ingress": [_project_policy_rule(rule, "_from", "from") for rule in ingress],
         "egress": [_project_policy_rule(rule, "to", "to") for rule in egress],
     }
     if policy_types is not None:
         projected_spec["policyTypes"] = sorted(policy_types)
     return {
-        "apiVersion": _required_string_attribute(value, "api_version"),
-        "kind": _required_string_attribute(value, "kind"),
+        **_list_item_type(value, "NetworkPolicy", "networking.k8s.io/v1"),
         "metadata": {
             "namespace": _required_string_attribute(metadata, "namespace"),
             "name": _required_string_attribute(metadata, "name"),
@@ -1284,8 +1291,7 @@ def _project_pod(value: Any, projected_label_keys: set[str]) -> dict[str, Any]:
         ready = ready_values[0] if ready_values else None
 
     return {
-        "apiVersion": _required_string_attribute(value, "api_version"),
-        "kind": _required_string_attribute(value, "kind"),
+        **_list_item_type(value, "Pod", "v1"),
         "metadata": {
             "namespace": _required_string_attribute(metadata, "namespace"),
             "name": _required_string_attribute(metadata, "name"),

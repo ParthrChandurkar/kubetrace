@@ -372,6 +372,11 @@ git diff --check
 The unit tests use fixtures and fake Kubernetes clients. They do not require a
 cluster, network access, Docker, Minikube, root, or eBPF support.
 
+The offline SDK contract tests verify how the Kubernetes Python client decodes
+HTTP responses consumed by KubeTrace. With the optional `kubernetes` extra
+available, run `python -m pytest tests/test_kubernetes_sdk_contract.py`. The
+suite skips when the SDK is absent and needs no live cluster or kubeconfig.
+
 ## Limitations
 
 - Only `SERVICE_NO_READY_ENDPOINTS` is implemented.

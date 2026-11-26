@@ -634,7 +634,7 @@ def api_policy(name: str) -> SimpleNamespace:
 
 def api_policy_with_ingress_rule(name: str) -> SimpleNamespace:
     item = api_policy(name)
-    item.spec.ingress = [SimpleNamespace(from_=[], ports=[])]
+    item.spec.ingress = [SimpleNamespace(_from=[], ports=[])]
     return item
 
 
@@ -642,7 +642,7 @@ def api_policy_with_port(name: str) -> SimpleNamespace:
     item = api_policy(name)
     item.spec.ingress = [
         SimpleNamespace(
-            from_=[],
+            _from=[],
             ports=[SimpleNamespace(protocol="TCP", port=443, end_port=None)],
         )
     ]
@@ -726,7 +726,7 @@ def test_network_policy_projection_preserves_only_evaluation_fields() -> None:
     )
     item.spec.ingress = [
         SimpleNamespace(
-            from_=[
+            _from=[
                 SimpleNamespace(
                     pod_selector=api_selector(app="caller"),
                     namespace_selector=api_selector(team="trusted"),
@@ -743,7 +743,7 @@ def test_network_policy_projection_preserves_only_evaluation_fields() -> None:
                     pod_selector=None,
                     namespace_selector=None,
                     ip_block=SimpleNamespace(
-                        cidr="192.0.2.0/24", except_=["192.0.2.128/25"]
+                        cidr="192.0.2.0/24", _except=["192.0.2.128/25"]
                     ),
                 )
             ],
