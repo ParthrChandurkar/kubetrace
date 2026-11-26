@@ -1602,9 +1602,7 @@ def _label_selector_matches(
             not present or value not in requirement.values
         ):
             return False
-        if requirement.operator == "NotIn" and (
-            not present or value in requirement.values
-        ):
+        if requirement.operator == "NotIn" and value in requirement.values:
             return False
         if requirement.operator == "Exists" and not present:
             return False

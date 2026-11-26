@@ -255,8 +255,23 @@ def test_policy_target_selector_mismatch_does_not_isolate_service_pod() -> None:
     assert any("allows the described" in item for item in report.derived_findings)
 
 
-def test_policy_match_expressions_follow_kubernetes_selector_semantics() -> None:
+@pytest.mark.parametrize(
+    ("label_changes", "matches"),
+    [
+        ({}, True),
+        ({"role": "worker"}, False),
+        ({"disabled": "yes"}, False),
+        ({"app": "other"}, False),
+    ],
+)
+def test_policy_match_expressions_follow_kubernetes_selector_semantics(
+    label_changes: dict[str, str], matches: bool
+) -> None:
     value = evidence()
+    labels = value["podList"]["items"][0]["metadata"]["labels"]
+    labels.update(label_changes)
+    # Keep the Pod in the Service when testing a policy matchLabels mismatch.
+    value["service"]["spec"]["selector"] = {"role": labels["role"]}
     expression_selector = {
         "matchLabels": {"app": "checkout"},
         "matchExpressions": [
@@ -278,9 +293,83 @@ def test_policy_match_expressions_follow_kubernetes_selector_semantics() -> None
 
     report = diagnose(value)
 
+    selected = "1/1" if matches else "0/1"
     assert any(
-        "1/1 Service Pods for ingress" in item for item in report.derived_findings
+        f"{selected} Service Pods for ingress" in item
+        for item in report.derived_findings
     )
+
+
+@pytest.mark.parametrize("context", ["target", "podSelector", "namespaceSelector"])
+@pytest.mark.parametrize(
+    ("disabled", "role_present", "matches"),
+    [
+        (None, True, True),
+        ("yes", True, False),
+        ("no", True, True),
+        (None, False, False),
+    ],
+    ids=["absent", "excluded", "different", "and-requirement-fails"],
+)
+def test_not_in_matches_absent_labels_in_policy_selectors(
+    context: str, disabled: str | None, role_present: bool, matches: bool
+) -> None:
+    value = evidence()
+    requirements = {
+        "matchExpressions": [
+            {"key": "disabled", "operator": "NotIn", "values": ["yes"]},
+            {"key": "role", "operator": "Exists"},
+        ]
+    }
+    labels = {"role": "frontend"} if role_present else {}
+    if disabled is not None:
+        labels["disabled"] = disabled
+
+    if context == "target":
+        value["podList"]["items"][0]["metadata"]["labels"] = {
+            "app": "checkout",
+            **labels,
+        }
+        add_policies(value, [policy("target", pod_selector=requirements)])
+        add_traffic(value, "ingress")
+        allows = not matches
+    else:
+        add_policies(
+            value, [policy("peer", ingress=[allow_rule({context: requirements})])]
+        )
+        add_traffic(
+            value,
+            "ingress",
+            namespace="shop",
+            pod_labels=labels,
+            namespace_labels=labels,
+        )
+        allows = matches
+
+    expected = "allows the described" if allows else "does not allow the described"
+    assert any(expected in item for item in diagnose(value).derived_findings)
+
+
+@pytest.mark.parametrize("operator", ["Equals", "NotEquals"])
+def test_policy_rejects_non_kubernetes_match_expression_operators(
+    operator: str,
+) -> None:
+    value = evidence()
+    add_policies(
+        value,
+        [
+            policy(
+                "invalid-operator",
+                pod_selector={
+                    "matchExpressions": [
+                        {"key": "role", "operator": operator, "values": ["frontend"]}
+                    ]
+                },
+            )
+        ],
+    )
+    with pytest.raises(EvidenceValidationError, match="operator must be In, NotIn"):
+        diagnose(value)
 
 
 def test_namespace_selector_mismatch_does_not_allow_peer() -> None:
