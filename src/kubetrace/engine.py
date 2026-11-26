@@ -192,11 +192,15 @@ def _timestamp(value: Any, path: str, errors: list[str]) -> tuple[str, str]:
         parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
     except ValueError:
         errors.append(f"{path} must be an ISO 8601 timestamp")
-        return timestamp, timestamp
+        return timestamp, ""
     if parsed.tzinfo is None:
         errors.append(f"{path} must include a timezone")
-        return timestamp, timestamp
-    normalized = parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        return timestamp, ""
+    try:
+        normalized = parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    except OverflowError:
+        errors.append(f"{path} must be representable in UTC")
+        return timestamp, ""
     return timestamp, normalized
 
 
@@ -1108,6 +1112,49 @@ def _normalize_flow_endpoint(value: Any, path: str, errors: list[str]) -> FlowEn
     return FlowEndpoint(namespace, pod_name, identity, ip_value)
 
 
+def _normalize_flow(value: Any, path: str, errors: list[str]) -> Flow:
+    flow = _object(value, path, errors)
+    _, timestamp = _timestamp(flow.get("timestamp"), f"{path}.timestamp", errors)
+    verdict = _safe_string(flow.get("verdict"), f"{path}.verdict", errors).upper()
+    direction = _optional_string(flow.get("direction"), f"{path}.direction", errors)
+    if direction is not None and direction not in {"ingress", "egress"}:
+        errors.append(f"{path}.direction must be ingress, egress, or null")
+    protocol = _optional_string(flow.get("protocol"), f"{path}.protocol", errors)
+    if protocol is not None:
+        protocol = protocol.upper()
+        if protocol not in {"TCP", "UDP", "SCTP", "ICMP", "ICMPV6"}:
+            errors.append(f"{path}.protocol is unsupported")
+    ports: list[int | None] = []
+    for field in ("sourcePort", "destinationPort"):
+        port = flow.get(field)
+        if port is not None and (
+            isinstance(port, bool)
+            or not isinstance(port, int)
+            or not 0 <= port <= 65535
+        ):
+            errors.append(f"{path}.{field} must be an integer from 0 to 65535 or null")
+            port = None
+        ports.append(port)
+    policy_related = flow.get("policyRelated")
+    if policy_related is not None and not isinstance(policy_related, bool):
+        errors.append(f"{path}.policyRelated must be a boolean or null")
+        policy_related = None
+    return Flow(
+        timestamp,
+        verdict,
+        direction,
+        _normalize_flow_endpoint(flow.get("source"), f"{path}.source", errors),
+        _normalize_flow_endpoint(
+            flow.get("destination"), f"{path}.destination", errors
+        ),
+        protocol,
+        ports[0],
+        ports[1],
+        _optional_string(flow.get("dropReason"), f"{path}.dropReason", errors),
+        policy_related,
+    )
+
+
 def _normalize_flow_evidence(
     raw: Mapping[str, Any], collection: dict[str, Any], errors: list[str]
 ) -> FlowEvidence | None:
@@ -1150,53 +1197,10 @@ def _normalize_flow_evidence(
         raise EvidenceValidationError(
             [f"flow count exceeds the {MAX_FLOWS}-flow limit"]
         )
-    flows: list[Flow] = []
-    for index, value in enumerate(flows_value):
-        path = f"flows[{index}]"
-        flow = _object(value, path, errors)
-        _, timestamp = _timestamp(flow.get("timestamp"), f"{path}.timestamp", errors)
-        verdict = _safe_string(flow.get("verdict"), f"{path}.verdict", errors).upper()
-        direction = _optional_string(flow.get("direction"), f"{path}.direction", errors)
-        if direction is not None and direction not in {"ingress", "egress"}:
-            errors.append(f"{path}.direction must be ingress, egress, or null")
-        protocol = _optional_string(flow.get("protocol"), f"{path}.protocol", errors)
-        if protocol is not None:
-            protocol = protocol.upper()
-            if protocol not in {"TCP", "UDP", "SCTP", "ICMP", "ICMPV6"}:
-                errors.append(f"{path}.protocol is unsupported")
-        ports: list[int | None] = []
-        for field in ("sourcePort", "destinationPort"):
-            port = flow.get(field)
-            if port is not None and (
-                isinstance(port, bool)
-                or not isinstance(port, int)
-                or not 0 <= port <= 65535
-            ):
-                errors.append(
-                    f"{path}.{field} must be an integer from 0 to 65535 or null"
-                )
-                port = None
-            ports.append(port)
-        policy_related = flow.get("policyRelated")
-        if policy_related is not None and not isinstance(policy_related, bool):
-            errors.append(f"{path}.policyRelated must be a boolean or null")
-            policy_related = None
-        flows.append(
-            Flow(
-                timestamp,
-                verdict,
-                direction,
-                _normalize_flow_endpoint(flow.get("source"), f"{path}.source", errors),
-                _normalize_flow_endpoint(
-                    flow.get("destination"), f"{path}.destination", errors
-                ),
-                protocol,
-                ports[0],
-                ports[1],
-                _optional_string(flow.get("dropReason"), f"{path}.dropReason", errors),
-                policy_related,
-            )
-        )
+    flows = [
+        _normalize_flow(value, f"flows[{index}]", errors)
+        for index, value in enumerate(flows_value)
+    ]
     unique = {flow: None for flow in flows}
     normalized = tuple(sorted(unique, key=lambda flow: (flow.timestamp, repr(flow))))
     completeness = [f"{issue.operation}: {issue.message}" for issue in issues]
@@ -2466,6 +2470,11 @@ def _hubble_analysis(
         limitations.append(
             "Non-overlapping flow and Kubernetes snapshots are stale for this "
             "bounded investigation."
+        )
+    elif not matched and flow_evidence.completeness_issues:
+        limitations.append(
+            "Incomplete Hubble evidence cannot establish whether matching flows "
+            "occurred."
         )
     elif not matched:
         findings.append("No matching Hubble flows were observed in the bounded window.")

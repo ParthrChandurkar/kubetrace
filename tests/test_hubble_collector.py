@@ -17,6 +17,8 @@ from kubetrace.hubble_collector import (
     HubbleRequest,
     SubprocessHubbleClient,
 )
+from kubetrace.models import Outcome
+from kubetrace.reporting import report_payload
 
 FIXTURES = Path(__file__).parents[1] / "fixtures"
 NOW = datetime(2026, 10, 26, 12, 0, tzinfo=UTC)
@@ -200,6 +202,98 @@ def test_malformed_response_and_oversize_output_are_incomplete() -> None:
     assert oversized["collection"]["hubbleFlowCollection"]["status"] == "incomplete"
 
 
+@pytest.mark.parametrize(
+    "bad_record",
+    [
+        {"time": "not-a-timestamp-secret"},
+        {"time": "0001-01-01T00:00:00+01:00"},
+        {"time": "2026-10-26T11:59:45"},
+        {"destination": {"identity": True}},
+        {"IP": {"destination": "invalid-ip-secret"}},
+        {"l4": {"TCP": {"destination_port": 65536}}},
+    ],
+)
+def test_invalid_live_flow_cannot_erase_kubernetes_findings(
+    bad_record: dict[str, Any],
+) -> None:
+    wire = json.loads(response())
+    wire["flow"].update(bad_record)
+    raw = collect(json.dumps(wire))
+    report = run_diagnostic(StaticCollector(raw))
+    assert raw["flows"] == []
+    assert report.outcome is Outcome.FINDING
+    assert any("Ready=False" in cause for cause in report.confirmed_causes)
+    assert [issue.code for issue in report.collection_issues] == ["malformed_response"]
+    assert not any("No matching" in finding for finding in report.derived_findings)
+    assert "secret" not in json.dumps(raw)
+    assert "secret" not in json.dumps(report_payload(report))
+
+
+def test_mixed_hubble_records_preserve_valid_flow_and_policy_evaluation() -> None:
+    base = json.loads(
+        (FIXTURES / "service-networkpolicy-ingress-default-deny.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    base["collection"]["collectedAt"] = "2026-10-26T12:00:00Z"
+    invalid = json.loads(response())
+    invalid["flow"]["time"] = "secret-bad-timestamp"
+    bad_lines = ("secret-invalid-json", json.dumps(invalid))
+    collector = HubbleCollector(
+        StaticCollector(base),
+        FakeHubble("\n".join((*bad_lines, response()))),
+        lambda: NOW,
+    )
+
+    report = run_diagnostic(collector)
+    assert report.outcome is Outcome.FINDING
+    assert any("does not allow" in finding for finding in report.derived_findings)
+    assert any(
+        "1 matching dropped flows" in finding for finding in report.derived_findings
+    )
+    assert [issue.code for issue in report.collection_issues] == ["malformed_response"]
+    assert not any("Hubble explicitly" in cause for cause in report.confirmed_causes)
+
+
+@pytest.mark.parametrize(
+    ("record", "issue"),
+    [
+        ({"node_status": {"state_change": 1}}, None),
+        ({"lost_events": {"num_events_lost": 2}}, "lost_events"),
+        ({"node_status": {"state_change": "NODE_UNAVAILABLE"}}, "nodes_unavailable"),
+        ({"nodeStatus": {"stateChange": "NODE_ERROR"}}, "nodes_unavailable"),
+    ],
+)
+def test_protocol_records_are_not_flows(
+    record: dict[str, Any], issue: str | None
+) -> None:
+    raw = collect("\n".join((json.dumps(record), response())), max_flows=1)
+    report = run_diagnostic(StaticCollector(raw))
+    collection = raw["collection"]["hubbleFlowCollection"]
+    assert len(raw["flows"]) == 1
+    assert collection["truncated"] is False
+    assert collection["status"] == ("incomplete" if issue else "complete")
+    assert [item.code for item in report.collection_issues] == (
+        [issue] if issue else []
+    )
+    assert any("Hubble explicitly" in cause for cause in report.confirmed_causes) == (
+        issue is None
+    )
+
+
+def test_loss_only_window_cannot_support_a_negative_flow_finding() -> None:
+    raw = collect('{"lost_events":{"num_events_lost":2}}')
+    report = run_diagnostic(StaticCollector(raw))
+    assert report.outcome is Outcome.FINDING
+    assert any(
+        "cannot establish whether matching flows occurred" in item
+        for item in report.limitations
+    )
+    assert not any(
+        "No matching Hubble flows" in item for item in report.derived_findings
+    )
+
+
 def test_invalid_fixture_flow_fields_are_rejected() -> None:
     raw = collect(response())
     raw["flows"][0]["source"]["ip"] = "not-an-ip"
@@ -261,7 +355,39 @@ def test_subprocess_client_uses_bounded_argument_array(
         "11",
     ]
     assert captured["options"]["shell"] is False
-    assert captured["options"]["stderr"] == subprocess.DEVNULL
+    assert captured["options"]["stderr"] == subprocess.PIPE
+
+
+def test_subprocess_preserves_relay_coverage_issue_without_leaking_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    popen = subprocess.Popen
+    stdout = response()
+    stderr = json.dumps(
+        {"node_status": {"state_change": 2, "message": "secret relay diagnostic"}}
+    )
+
+    def start_child(command: list[str], **options: Any) -> subprocess.Popen[bytes]:
+        script = (
+            f"import sys; sys.stdout.write({stdout!r}); sys.stderr.write({stderr!r})"
+        )
+        return popen([sys.executable, "-c", script], **options)
+
+    monkeypatch.setattr(subprocess, "Popen", start_child)
+    evidence = base_evidence()
+    evidence["collection"]["collectedAt"] = "2026-10-26T12:00:00Z"
+    collector = HubbleCollector(
+        StaticCollector(evidence),
+        SubprocessHubbleClient(),
+        lambda: NOW,
+        max_output_bytes=len(stdout),
+    )
+    report = run_diagnostic(collector)
+    assert report.outcome is Outcome.FINDING
+    assert [issue.code for issue in report.collection_issues] == ["nodes_unavailable"]
+    assert any("matching dropped flows" in item for item in report.derived_findings)
+    assert not any("Hubble explicitly" in item for item in report.confirmed_causes)
+    assert "secret relay diagnostic" not in json.dumps(report_payload(report))
 
 
 @pytest.mark.parametrize(

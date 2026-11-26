@@ -5,15 +5,16 @@ from __future__ import annotations
 import json
 import subprocess
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from io import BufferedReader
 from threading import Thread
 from typing import Any, BinaryIO, Protocol
 
-from kubetrace.engine import EvidenceCollector
+from kubetrace.engine import EvidenceCollector, _normalize_flow
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,10 @@ class HubbleRequest:
 
 class HubbleClient(Protocol):
     def observe(self, request: HubbleRequest) -> str | bytes: ...
+
+
+class _PartialRelayOutput(bytes):
+    """Bounded CLI stdout with relay coverage loss reported on stderr."""
 
 
 class SubprocessHubbleClient:
@@ -59,21 +64,31 @@ class SubprocessHubbleClient:
             shell=False,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             bufsize=0,
         ) as process:
-            assert process.stdout is not None
+            assert process.stdout is not None and process.stderr is not None
             result: Future[bytes] = Future()
+            node_gap: Future[bool] = Future()
             reader = Thread(
                 target=_read_bounded_output,
                 args=(process.stdout, request.max_output_bytes, result),
                 daemon=True,
             )
+            stderr_reader = Thread(
+                target=_read_node_status, args=(process.stderr, node_gap), daemon=True
+            )
             try:
                 reader.start()
+                stderr_reader.start()
                 output = result.result(timeout=max(0.0, deadline - time.monotonic()))
+                nodes_unavailable = node_gap.result(
+                    timeout=max(0.0, deadline - time.monotonic())
+                )
                 if process.wait(timeout=max(0.0, deadline - time.monotonic())):
                     raise RuntimeError("hubble command failed")
+                if nodes_unavailable:
+                    return _PartialRelayOutput(output)
                 return output
             finally:
                 if process.poll() is None:
@@ -92,6 +107,31 @@ def _read_bounded_output(stream: BinaryIO, limit: int, result: Future[bytes]) ->
             if len(output) + len(chunk) > limit:
                 raise ValueError("hubble output limit exceeded")
             output.extend(chunk)
+    except (OSError, ValueError) as error:
+        result.set_exception(error)
+
+
+def _read_node_status(stream: BinaryIO, result: Future[bool]) -> None:
+    """Drain CLI diagnostics, retaining only whether relay coverage degraded."""
+
+    unavailable = False
+    try:
+        with BufferedReader(stream) as reader:
+            while line := reader.readline(65_537):
+                if len(line) > 65_536:
+                    unavailable |= line.lstrip().startswith(b"{")
+                    while line and not line.endswith(b"\n"):
+                        line = reader.readline(65_537)
+                    continue
+                if not line.lstrip().startswith(b"{"):
+                    continue
+                try:
+                    record = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(record, Mapping):
+                    unavailable |= _protocol_issue(record) == "nodes_unavailable"
+        result.set_result(unavailable)
     except (OSError, ValueError) as error:
         result.set_exception(error)
 
@@ -149,20 +189,50 @@ class HubbleCollector:
             if isinstance(payload, bytes):
                 if len(payload) > self._max_output_bytes:
                     raise ValueError
-                text = payload.decode("utf-8")
+                lines = payload.split(b"\n")
             elif isinstance(payload, str):
                 if len(payload.encode("utf-8")) > self._max_output_bytes:
                     raise ValueError
-                text = payload
+                lines = payload.split("\n")
             else:
                 raise TypeError
-            projected = [_project_response(line) for line in _json_records(text)]
-            if len(projected) > self._max_flows:
-                flow_collection["truncated"] = True
-                projected = projected[: self._max_flows]
+            projected = []
+            issues = (
+                {"nodes_unavailable"}
+                if isinstance(payload, _PartialRelayOutput)
+                else set()
+            )
+            for line in lines:
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(
+                        line.decode("utf-8") if isinstance(line, bytes) else line
+                    )
+                    if not isinstance(record, Mapping):
+                        raise TypeError
+                    protocol_issue = _protocol_issue(record)
+                    if protocol_issue is not None:
+                        if protocol_issue:
+                            issues.add(protocol_issue)
+                        continue
+                    flow = _project_response(record)
+                    errors: list[str] = []
+                    _normalize_flow(flow, "flow", errors)
+                    if errors:
+                        raise ValueError
+                except (TypeError, ValueError, RecursionError):
+                    issues.add("malformed_response")
+                    continue
+                if len(projected) == self._max_flows:
+                    flow_collection["truncated"] = True
+                else:
+                    projected.append(flow)
+            for code in sorted(issues):
+                _issue(flow_collection, code, _RECORD_ISSUES[code])
             evidence["flows"] = projected
             flow_collection["status"] = (
-                "incomplete" if flow_collection["truncated"] else "complete"
+                "incomplete" if issues or flow_collection["truncated"] else "complete"
             )
         except (subprocess.TimeoutExpired, TimeoutError):
             _issue(flow_collection, "timeout", "Hubble observation timed out.")
@@ -187,16 +257,26 @@ def _render_time(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _json_records(text: str) -> Sequence[Mapping[str, Any]]:
-    records: list[Mapping[str, Any]] = []
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        value = json.loads(line)
-        if not isinstance(value, Mapping):
-            raise TypeError
-        records.append(value)
-    return records
+_RECORD_ISSUES = {
+    "malformed_response": "Hubble returned invalid records.",
+    "lost_events": "Hubble reported lost events in the observation.",
+    "nodes_unavailable": "Hubble reported incomplete relay node coverage.",
+}
+
+
+def _protocol_issue(record: Mapping[str, Any]) -> str | None:
+    """Return a completeness issue, an informational marker, or None for a flow."""
+
+    if "lost_events" in record or "lostEvents" in record:
+        return "lost_events"
+    if "node_status" in record or "nodeStatus" in record:
+        status = record.get("node_status", record.get("nodeStatus"))
+        if isinstance(status, Mapping):
+            state = status.get("state_change", status.get("stateChange"))
+            if state in (1, "NODE_CONNECTED"):
+                return ""
+        return "nodes_unavailable"
+    return None
 
 
 def _project_response(response: Mapping[str, Any]) -> dict[str, Any]:
@@ -221,8 +301,10 @@ def _project_response(response: Mapping[str, Any]) -> dict[str, Any]:
     direction = flow.get("traffic_direction", flow.get("direction"))
     if isinstance(direction, str):
         direction = direction.lower()
-    else:
-        direction = None
+        if direction == "traffic_direction_unknown":
+            direction = None
+    elif direction is not None:
+        raise TypeError
     return {
         "timestamp": timestamp,
         "verdict": verdict.upper(),
@@ -238,10 +320,11 @@ def _project_response(response: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _endpoint(value: Any, flow: Mapping[str, Any], side: str) -> dict[str, Any]:
-    item = value if isinstance(value, Mapping) else {}
-    ip_layer = flow.get("IP")
-    if not isinstance(ip_layer, Mapping):
-        ip_layer = flow.get("ip") if isinstance(flow.get("ip"), Mapping) else {}
+    item = {} if value is None else value
+    ip_layer = flow.get("IP", flow.get("ip"))
+    ip_layer = {} if ip_layer is None else ip_layer
+    if not isinstance(item, Mapping) or not isinstance(ip_layer, Mapping):
+        raise TypeError
     return {
         "namespace": item.get("namespace"),
         "pod": item.get("pod_name", item.get("pod")),
@@ -251,8 +334,10 @@ def _endpoint(value: Any, flow: Mapping[str, Any], side: str) -> dict[str, Any]:
 
 
 def _layer4(value: Any) -> tuple[str | None, int | None, int | None]:
-    if not isinstance(value, Mapping):
+    if value is None:
         return None, None, None
+    if not isinstance(value, Mapping):
+        raise TypeError
     for key in ("TCP", "UDP", "SCTP", "tcp", "udp", "sctp"):
         ports = value.get(key)
         if isinstance(ports, Mapping):
