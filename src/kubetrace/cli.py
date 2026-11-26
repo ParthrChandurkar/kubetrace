@@ -124,7 +124,9 @@ def _parser() -> argparse.ArgumentParser:
         "--peer-pod-label", action="append", default=[], metavar="KEY=VALUE"
     )
     kubernetes.add_argument(
-        "--hubble", action="store_true", help="collect an optional Hubble flow window"
+        "--hubble",
+        action="store_true",
+        help="collect standalone Hubble observations without Service attribution",
     )
     kubernetes.add_argument("--hubble-executable", default="hubble")
     kubernetes.add_argument("--hubble-server")

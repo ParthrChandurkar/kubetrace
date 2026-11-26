@@ -205,6 +205,11 @@ def _guidance(report: DiagnosticReport, evidence: EvidenceBundle) -> tuple[str, 
             "Compare the conflicting source resource versions and timestamps, then "
             "recollect the sources in a tighter window before choosing a cause."
         )
+    if DiagnosticReason.HUBBLE_CLUSTER_UNVERIFIED in reasons:
+        verification.append(
+            "Inspect Hubble observations separately and verify the relay's cluster "
+            "association before using them to explain the Kubernetes finding."
+        )
     if DiagnosticReason.HUBBLE_ASSOCIATION_UNCERTAIN in reasons:
         verification.append(
             "Verify Hubble endpoint identities against the Pod references and IPs "

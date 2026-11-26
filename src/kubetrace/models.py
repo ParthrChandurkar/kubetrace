@@ -273,6 +273,7 @@ class DiagnosticReason(StrEnum):
     POD_COLLECTION_INCOMPLETE = "pod_collection_incomplete"
     POLICY_COLLECTION_INCOMPLETE = "policy_collection_incomplete"
     HUBBLE_COLLECTION_INCOMPLETE = "hubble_collection_incomplete"
+    HUBBLE_CLUSTER_UNVERIFIED = "hubble_cluster_unverified"
     EVIDENCE_CONFLICT = "evidence_conflict"
     NO_PODS_OBSERVED = "no_pods_observed"
     SELECTOR_MATCHES_NO_PODS = "selector_matches_no_pods"

@@ -432,7 +432,9 @@ def test_cli_enables_hubble_only_when_requested(
     clients: list[FakeHubble] = []
 
     def session_factory(*_args: Any) -> _KubernetesSession:
-        return _KubernetesSession(StaticCollector(base_evidence()), lambda: None)
+        evidence = base_evidence()
+        evidence["collection"]["source"] = "kubernetes-api"
+        return _KubernetesSession(StaticCollector(evidence), lambda: None)
 
     def client_factory(executable: str, server: str | None) -> FakeHubble:
         assert executable == "custom-hubble"
@@ -460,7 +462,15 @@ def test_cli_enables_hubble_only_when_requested(
 
     assert status == 0
     assert clients and clients[0].requests
-    assert "Hubble observed" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert "Hubble observed" in captured.out
+    payload = json.loads(captured.out)
+    assert payload["schemaVersion"] == "kubetrace.report/v2"
+    assert payload["outcome"] == "finding"
+    assert "standalone flow records" in captured.out
+    assert "cluster provenance is unverified" in captured.out
+    assert "correlated Hubble" not in captured.out
+    assert "Inspect Hubble observations separately" in captured.err
 
 
 def test_fixture_cli_never_constructs_hubble_client(

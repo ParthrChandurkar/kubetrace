@@ -2310,6 +2310,45 @@ def _hubble_analysis(
     if flow_evidence is None:
         return (), (), (), (), ()
     limitations = list(flow_evidence.completeness_issues)
+    # Fixtures model a synthetic shared scope. Live relay output has no verified
+    # relationship to the selected Kubernetes API, even if identifiers overlap.
+    if evidence.source != "fixture":
+        reasons.add(DiagnosticReason.HUBBLE_CLUSTER_UNVERIFIED)
+        limitations.append(
+            "Hubble cluster provenance is unverified. The CLI cannot bind the relay "
+            "to the selected Kubernetes cluster, so its observations are not "
+            "attributed to this Service."
+        )
+        flows = flow_evidence.flows
+        forwarded = sum(flow.verdict in {"FORWARDED", "REDIRECTED"} for flow in flows)
+        dropped = sum(flow.verdict == "DROPPED" for flow in flows)
+        policy_drops = sum(
+            flow.verdict == "DROPPED" and flow.policy_related is True for flow in flows
+        )
+        observations = (
+            (
+                ObservedEvidence(
+                    statement=(
+                        f"Hubble observed {len(flows)} standalone flow records: "
+                        f"{forwarded} forwarded or redirected, {dropped} dropped "
+                        f"({policy_drops} marked policy-related)."
+                    ),
+                    source="hubble",
+                    source_collected_at=(
+                        flow_evidence.window_end or evidence.source_collected_at
+                    ),
+                    collected_at=evidence.collected_at,
+                    resource=(
+                        f"HubbleFlowWindow/{flow_evidence.window_start}"
+                        f"..{flow_evidence.window_end}"
+                    ),
+                    transformations=("projected metadata-only Hubble flow fields",),
+                ),
+            )
+            if flows
+            else ()
+        )
+        return observations, (), (), (), tuple(limitations)
     service = evidence.service
     if service is None:
         limitations.append("An observed Service is required for Hubble correlation.")

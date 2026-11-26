@@ -112,6 +112,65 @@ def test_ready_endpoint_and_relevant_drop_are_both_reported() -> None:
     assert any("does not establish" in item for item in report.limitations)
 
 
+@pytest.mark.parametrize(
+    ("kubernetes_id", "hubble_id", "hubble_status"),
+    [
+        ("cluster-a", "cluster-b", "complete"),
+        ("cluster-a", "cluster-a", "complete"),
+        ("cluster-a", None, "complete"),
+        (None, "cluster-b", "complete"),
+        (None, None, "incomplete"),
+    ],
+    ids=["different", "same-unverified", "no-hubble-id", "no-kube-id", "incomplete"],
+)
+def test_live_hubble_observations_are_unattributed(
+    kubernetes_id: str | None, hubble_id: str | None, hubble_status: str
+) -> None:
+    value = fixture("incident-explicit-policy-denial.json")
+    value["collection"]["source"] = "kubernetes-api"
+    add_flow_collection(value, value["flows"], status=hubble_status)
+    # These are merely claims in the input, including when their values agree.
+    if kubernetes_id is not None:
+        value["collection"]["clusterId"] = kubernetes_id
+    if hubble_id is not None:
+        value["collection"]["hubbleFlowCollection"]["clusterId"] = hubble_id
+
+    report = diagnose(value)
+    payload = report_payload(report)
+
+    assert payload["schemaVersion"] == "kubetrace.report/v2"
+    assert report.outcome is Outcome.FINDING
+    assert any("Ready=False" in item for item in report.confirmed_causes)
+    assert any("does not allow" in item for item in report.derived_findings)
+    assert not any("Hubble" in item for item in report.confirmed_causes)
+    assert not any("Hubble" in item for item in report.derived_findings)
+    assert not any("drops" in item for item in report.possible_causes)
+    assert "correlated Hubble" not in report.summary
+    observation = next(
+        item for item in report.observed_evidence if item.source == "hubble"
+    )
+    assert "1 dropped" in observation.statement
+    assert "1 marked policy-related" in observation.statement
+    assert "checkout" not in observation.statement
+    assert any("cluster provenance" in item for item in report.limitations)
+    if hubble_status == "incomplete":
+        assert any(issue.code == "timeout" for issue in report.collection_issues)
+
+
+def test_empty_unverified_relay_window_says_nothing_about_service_traffic() -> None:
+    value = fixture("service-ready-endpoint-hubble-drop.json")
+    value["collection"]["source"] = "kubernetes-api"
+    add_flow_collection(value, [])
+
+    report = diagnose(value)
+
+    assert report.outcome is Outcome.NO_FINDING
+    assert not any("Hubble" in item for item in report.derived_findings)
+    assert any(
+        "cluster provenance is unverified" in item for item in report.limitations
+    )
+
+
 @pytest.mark.parametrize("hubble_status", ["complete", "incomplete"])
 def test_partial_ready_endpoint_cannot_enrich_independent_drop(
     hubble_status: str,
