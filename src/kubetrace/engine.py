@@ -2293,6 +2293,7 @@ def _normalized_datetime(value: str) -> datetime:
 
 def _hubble_analysis(
     evidence: EvidenceBundle,
+    endpoint_outcome: Outcome,
     reasons: set[DiagnosticReason],
 ) -> tuple[
     tuple[ObservedEvidence, ...],
@@ -2526,13 +2527,7 @@ def _hubble_analysis(
             "traffic context."
         )
 
-    endpoint_states = {
-        endpoint.ready
-        for endpoint_slice in (evidence.endpoint_slices or ())
-        for endpoint in endpoint_slice.endpoints
-    }
-    ready_endpoints = True in endpoint_states
-    if dropped and ready_endpoints:
+    if dropped and endpoint_outcome is Outcome.NO_FINDING:
         findings.append(
             f"EndpointSliceList/{service.identity}@"
             f"{evidence.endpoint_slice_resource_version} reports a ready endpoint, "
@@ -2542,7 +2537,7 @@ def _hubble_analysis(
             "Endpoint readiness does not establish that the observed network path "
             "or application request succeeded."
         )
-    if forwarded and endpoint_states and True not in endpoint_states:
+    if forwarded and endpoint_pods and endpoint_outcome is Outcome.FINDING:
         reasons.add(DiagnosticReason.EVIDENCE_CONFLICT)
         findings.append(
             f"Hubble reports forwarded traffic correlated to {service.identity}, "
@@ -2644,7 +2639,7 @@ def evaluate_service_no_ready_endpoints(evidence: EvidenceBundle) -> DiagnosticR
             reasons.add(reason)
     report = _evaluate_service_no_ready_endpoints(evidence, reasons)
     observations, findings, possible, confirmed, limitations = _hubble_analysis(
-        evidence, reasons
+        evidence, report.outcome, reasons
     )
     readiness_observations, readiness_findings, readiness_limitations = (
         _readiness_cross_source_analysis(evidence, report, reasons)

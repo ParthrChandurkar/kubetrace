@@ -5,8 +5,10 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from kubetrace.engine import run_diagnostic
-from kubetrace.models import Outcome
+from kubetrace.models import DiagnosticReason, Outcome
 from kubetrace.reporting import report_payload
 
 FIXTURES = Path(__file__).parents[1] / "fixtures"
@@ -108,6 +110,90 @@ def test_ready_endpoint_and_relevant_drop_are_both_reported() -> None:
     assert any("reports a ready endpoint" in item for item in report.derived_findings)
     assert any("matching dropped flows" in item for item in report.derived_findings)
     assert any("does not establish" in item for item in report.limitations)
+
+
+@pytest.mark.parametrize("hubble_status", ["complete", "incomplete"])
+def test_partial_ready_endpoint_cannot_enrich_independent_drop(
+    hubble_status: str,
+) -> None:
+    value = fixture("incident-explicit-policy-denial.json")
+    value["collection"]["status"] = "incomplete"
+    value["endpointSliceList"]["items"][0]["endpoints"][0]["conditions"]["ready"] = True
+    # The complete Pod snapshot supports the flow match independently of slice IPs.
+    flow = value["flows"][0]
+    flow["destination"]["ip"] = None
+    add_flow_collection(value, [flow], status=hubble_status)
+
+    report = diagnose(value)
+
+    assert report.outcome is Outcome.INCONCLUSIVE
+    assert "collection status is incomplete" in report.limitations
+    assert not any(
+        "reports a ready endpoint" in item for item in report.derived_findings
+    )
+    assert any("matching dropped flows" in item for item in report.derived_findings)
+    assert any(
+        "all Service-selected Pods Ready=False" in item
+        for item in report.derived_findings
+    )
+    if hubble_status == "incomplete":
+        assert any(issue.code == "timeout" for issue in report.collection_issues)
+        assert not any("Hubble explicitly" in item for item in report.confirmed_causes)
+
+
+@pytest.mark.parametrize("slice_status", ["partial", "unknown", "conflicting"])
+def test_inconclusive_endpoint_readiness_does_not_contradict_forwarded_flow(
+    slice_status: str,
+) -> None:
+    value = fixture("incident-forwarded-with-unready-endpoints.json")
+    endpoints = value["endpointSliceList"]["items"][0]["endpoints"]
+    if slice_status == "partial":
+        value["endpointSliceList"]["metadata"]["continue"] = "next"
+        value["flows"][0]["destination"]["ip"] = None
+    elif slice_status == "unknown":
+        endpoints[0]["conditions"]["ready"] = None
+    else:
+        duplicate = deepcopy(endpoints[0])
+        duplicate["conditions"]["ready"] = None
+        endpoints.append(duplicate)
+
+    report = diagnose(value)
+
+    assert report.outcome is Outcome.INCONCLUSIVE
+    assert any("matching forwarded flows" in item for item in report.derived_findings)
+    assert not any("zero ready endpoints" in item for item in report.derived_findings)
+    if slice_status == "conflicting":
+        assert DiagnosticReason.EVIDENCE_CONFLICT in report.reasons
+        assert any("Conflicting readiness" in item for item in report.limitations)
+    else:
+        assert DiagnosticReason.EVIDENCE_CONFLICT not in report.reasons
+
+
+def test_partial_slices_without_independent_identity_do_not_correlate_flows() -> None:
+    value = fixture("service-ready-endpoint-hubble-drop.json")
+    value["collection"]["status"] = "incomplete"
+    del value["collection"]["podListCollection"]
+    del value["podList"]
+
+    report = diagnose(value)
+
+    assert report.outcome is Outcome.INCONCLUSIVE
+    assert report.derived_findings == ()
+    assert report.confirmed_causes == ()
+    assert any("required for Hubble correlation" in item for item in report.limitations)
+
+
+def test_incomplete_hubble_preserves_validated_endpoint_readiness() -> None:
+    value = fixture("service-ready-endpoint-hubble-drop.json")
+    add_flow_collection(value, value["flows"], status="incomplete")
+
+    report = diagnose(value)
+
+    assert report.outcome is Outcome.NO_FINDING
+    assert any("reports a ready endpoint" in item for item in report.derived_findings)
+    assert any("matching dropped flows" in item for item in report.derived_findings)
+    assert any(issue.code == "timeout" for issue in report.collection_issues)
+    assert not any("Hubble explicitly" in item for item in report.confirmed_causes)
 
 
 def test_endpoint_slice_ip_can_correlate_when_hubble_pod_name_is_missing() -> None:
