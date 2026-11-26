@@ -267,6 +267,96 @@ def test_endpoint_slice_ip_can_correlate_when_hubble_pod_name_is_missing() -> No
     assert any("policy-related" in item for item in report.confirmed_causes)
 
 
+@pytest.mark.parametrize("pod_index", ["selectorless", "empty", "missing", "partial"])
+def test_matching_slice_pair_without_pod_index_remains_qualified(
+    pod_index: str,
+) -> None:
+    value = fixture("service-hubble-policy-drop.json")
+    if pod_index == "selectorless":
+        del value["service"]["spec"]["selector"]
+    elif pod_index == "empty":
+        value["podList"]["items"] = []
+    elif pod_index == "missing":
+        del value["collection"]["podListCollection"]
+        del value["podList"]
+    else:
+        value["collection"]["podListCollection"]["status"] = "incomplete"
+
+    report = diagnose(value)
+
+    assert report.outcome is Outcome.FINDING
+    assert any("matching dropped flows" in item for item in report.derived_findings)
+    assert not any("conflicting Pod-identity" in item for item in report.limitations)
+    assert any("verify the Pod/IP pair" in item for item in report.limitations)
+    assert not any("policy-related" in item for item in report.confirmed_causes)
+    hubble = next(item for item in report.observed_evidence if item.source == "hubble")
+    assert any(
+        "0 Pod-identity matches and 1 EndpointSlice-IP matches" in item
+        for item in hubble.transformations
+    )
+
+
+def test_partial_endpoint_collection_does_not_contradict_independent_pod_match() -> (
+    None
+):
+    value = fixture("service-hubble-policy-drop.json")
+    value["endpointSliceList"]["metadata"]["continue"] = "next"
+
+    report = diagnose(value)
+
+    assert report.outcome is Outcome.INCONCLUSIVE
+    assert any("matching dropped flows" in item for item in report.derived_findings)
+    assert not any("conflicting Pod-identity" in item for item in report.limitations)
+    assert any("verify the Pod/IP pair" in item for item in report.limitations)
+    assert not any("policy-related" in item for item in report.confirmed_causes)
+
+
+def test_slice_reference_does_not_override_disagreement_with_populated_pod_index() -> (
+    None
+):
+    value = fixture("service-hubble-policy-drop.json")
+    value["podList"]["items"][0]["metadata"]["name"] = "different-selected-pod"
+
+    report = diagnose(value)
+
+    assert any("conflicting Pod-identity" in item for item in report.limitations)
+    assert not any("matching dropped flows" in item for item in report.derived_findings)
+    assert not any("policy-related" in item for item in report.confirmed_causes)
+
+
+@pytest.mark.parametrize("change", ["wrong-ip", "wrong-pod", "no-reference", "partial"])
+def test_selectorless_slice_association_requires_supporting_evidence(
+    change: str,
+) -> None:
+    value = fixture("service-hubble-policy-drop.json")
+    del value["service"]["spec"]["selector"]
+    endpoint = value["endpointSliceList"]["items"][0]["endpoints"][0]
+    if change == "wrong-ip":
+        value["flows"][0]["destination"]["ip"] = "10.244.0.11"
+    elif change == "wrong-pod":
+        endpoint["targetRef"]["name"] = "different-pod"
+    elif change == "no-reference":
+        del endpoint["targetRef"]
+    else:
+        value["endpointSliceList"]["metadata"]["continue"] = "next"
+
+    report = diagnose(value)
+
+    assert not any("policy-related" in item for item in report.confirmed_causes)
+    assert any(
+        "matching dropped flows" in item for item in report.derived_findings
+    ) == (change == "no-reference")
+    if change == "wrong-pod":
+        assert any("conflicting Pod-identity" in item for item in report.limitations)
+    if change == "no-reference":
+        assert any("verify the Pod/IP pair" in item for item in report.limitations)
+    if change == "partial":
+        assert report.outcome is Outcome.INCONCLUSIVE
+        assert any(
+            "required for Hubble correlation" in item for item in report.limitations
+        )
+
+
 def test_conflicting_pod_identity_and_endpoint_ip_are_not_correlated() -> None:
     value = fixture("service-hubble-policy-drop.json")
     value["flows"][0]["destination"]["namespace"] = "other"

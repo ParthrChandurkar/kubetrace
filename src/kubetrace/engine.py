@@ -2149,12 +2149,6 @@ def _evaluate_service_no_ready_endpoints(
     )
 
 
-def _flow_endpoint_matches_pod(endpoint: FlowEndpoint, pods: set[str]) -> bool:
-    return bool(endpoint.namespace and endpoint.pod_name) and (
-        f"{endpoint.namespace}/{endpoint.pod_name}" in pods
-    )
-
-
 @dataclass(frozen=True)
 class _CorrelatedFlow:
     flow: Flow
@@ -2165,30 +2159,48 @@ class _CorrelatedFlow:
 def _match_service_endpoint(
     endpoint: FlowEndpoint,
     pod_ids: set[str],
-    endpoint_pods: Mapping[str, set[str | None]],
+    endpoint_pods: Mapping[str, set[str | None]] | None,
 ) -> tuple[tuple[str, ...], bool, bool]:
-    pod_identity_present = bool(endpoint.namespace and endpoint.pod_name)
-    pod_match = pod_identity_present and _flow_endpoint_matches_pod(endpoint, pod_ids)
-    ip_present = endpoint.ip is not None
-    references = endpoint_pods.get(endpoint.ip, set()) if endpoint.ip else set()
-    ip_match = bool(references)
-    if pod_identity_present and ip_present and pod_match != ip_match:
-        return (), True, False
+    pod_identity = (
+        f"{endpoint.namespace}/{endpoint.pod_name}"
+        if endpoint.namespace and endpoint.pod_name
+        else None
+    )
+    pod_match = pod_identity is not None and pod_identity in pod_ids
+    references = (
+        endpoint_pods.get(endpoint.ip, set())
+        if endpoint_pods is not None and endpoint.ip is not None
+        else set()
+    )
     known_pods = references - {None}
     if len(known_pods) > 1:
         return (), True, False
-    if (
-        pod_match
-        and ip_match
-        and known_pods
-        and (f"{endpoint.namespace}/{endpoint.pod_name}" not in known_pods)
-    ):
+    if pod_identity is not None and known_pods and pod_identity not in known_pods:
         return (), True, False
+
+    ip_match = bool(references)
+    if pod_identity is not None and endpoint.ip is not None:
+        # An empty Pod index has no identities to corroborate a slice match.
+        if ip_match and pod_ids and not pod_match:
+            return (), True, False
+        if pod_match and endpoint_pods is not None and not ip_match:
+            return (), True, False
+
     basis = (
         *(("Pod identity",) if pod_match else ()),
         *(("EndpointSlice IP",) if ip_match else ()),
     )
-    return basis, False, pod_match and ip_match and None in references
+    unverified = (
+        ip_match
+        and not pod_ids
+        or pod_match
+        and endpoint.ip is not None
+        and endpoint_pods is None
+        or pod_match
+        and ip_match
+        and None in references
+    )
+    return basis, False, unverified
 
 
 def _policy_correlation_state(
@@ -2367,8 +2379,9 @@ def _hubble_analysis(
         and not pod_evidence.completeness_issues
         else set()
     )
-    endpoint_pods: dict[str, set[str | None]] = {}
+    endpoint_pods: dict[str, set[str | None]] | None = None
     if not evidence.completeness_issues:
+        endpoint_pods = {}
         for endpoint_slice in evidence.endpoint_slices or ():
             for endpoint in endpoint_slice.endpoints:
                 endpoint_pods.setdefault(endpoint.address, set()).add(
@@ -2561,8 +2574,8 @@ def _hubble_analysis(
     if any(item.association_unverified for item in correlated):
         reasons.add(DiagnosticReason.HUBBLE_ASSOCIATION_UNCERTAIN)
         limitations.append(
-            "Some matching flows had no complete EndpointSlice Pod reference to "
-            "verify the Pod/IP pair and cannot confirm policy attribution."
+            "Some matching flows lack the Pod or EndpointSlice evidence needed "
+            "to verify the Pod/IP pair and cannot confirm policy attribution."
         )
     if out_of_window:
         limitations.append(
